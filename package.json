@@ -9,7 +9,7 @@
         "description": "Job queue database. The deploy button creates it for you — leave the suggested name unless you already have a database by that name."
       },
       "VIDEOS": {
-        "description": "Video storage bucket. Turn on **R2** once in the Cloudflare dashboard (the free tier is enough) before deploying; the button then creates this bucket for you."
+        "description": "Video storage bucket. Turn on **R2** once in the Cloudflare dashboard (the free tier is enough) before deploying; enabling R2 asks you to add a payment method at checkout, but usage under the free quota costs nothing. The button then creates this bucket for you."
       },
       "TELEGRAM_BOT_TOKEN": {
         "description": "Bot token from [@BotFather](https://t.me/BotFather): open a chat with it, send `/newbot`, and copy the token it gives you."

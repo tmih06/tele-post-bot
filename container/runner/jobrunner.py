@@ -177,6 +177,15 @@ class JobRunner:
             dest_dir,
             on_progress=lambda percent: report("download", percent),
         )
+        # Different bytes than a previous attempt recorded: any multipart
+        # upload in flight belongs to the old file, so its id and part
+        # etags must be dropped or the upload step would resume slices of
+        # the wrong video.
+        if state.file_sha256 and result.sha256 != state.file_sha256:
+            state.upload_id = ""
+            state.upload_part_size = 0
+            state.uploaded_parts = {}
+            state.uploaded = False
         state.stage = "downloaded"
         state.file_path = result.file_path
         state.file_size = result.size_bytes

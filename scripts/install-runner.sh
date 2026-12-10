@@ -82,14 +82,27 @@ WORKER_BASE_URL_VALUE="${WORKER_BASE_URL_VALUE%/}"
 [ -n "$WORKER_BASE_URL_VALUE" ] || die "Worker URL is empty. Re-run and paste your Worker address (from the /setup page)."
 [ -n "$RUNNER_SECRET_VALUE" ] || die "Runner secret is empty. Re-run and paste the RUNNER_SECRET you set when deploying the Worker."
 [ -n "$TRYPOST_API_KEY_VALUE" ] || die "TryPost API key is empty. Re-run and paste your TryPost workspace API key."
+
+reject_bad_chars() {
+  # $1=label, $2=value: no spaces, tabs, line breaks, or control chars.
+  case "$2" in
+    *" "*|*$'\t'*|*$'\n'*|*$'\r'*)
+      die "$1 must not contain spaces or line breaks. Paste it again without spaces." ;;
+  esac
+  if printf '%s' "$2" | LC_ALL=C grep -q '[^ -~]'; then
+    die "$1 contains control characters. Paste a plain value without line breaks."
+  fi
+}
+reject_bad_chars "Worker URL" "$WORKER_BASE_URL_VALUE"
+reject_bad_chars "Runner secret" "$RUNNER_SECRET_VALUE"
+reject_bad_chars "TryPost API key" "$TRYPOST_API_KEY_VALUE"
+
 case "$WORKER_BASE_URL_VALUE" in
-  *\ *|"") die "Worker URL must not contain spaces." ;;
-esac
-case "$RUNNER_SECRET_VALUE" in
-  *\ *|*$'\n'*) die "Runner secret must not contain spaces. Paste it again." ;;
-esac
-case "$TRYPOST_API_KEY_VALUE" in
-  *\ *|*$'\n'*) die "TryPost API key must not contain spaces. Paste it again." ;;
+  https://*) ;;
+  http://localhost|http://localhost:*|http://localhost/*|\
+  http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|\
+  http://[::1]|http://[::1]:*|http://[::1]/*) ;;
+  *) die "Worker URL must start with https:// (plain http:// is only allowed for localhost testing). Copy the https://... address from the /setup page." ;;
 esac
 case "$RUNNER_SECRET_VALUE" in
   replace-me) die "Runner secret is still the placeholder. Paste your real RUNNER_SECRET." ;;

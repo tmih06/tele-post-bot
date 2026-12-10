@@ -63,11 +63,13 @@ class FakeUploader:
         self.upload_calls = 0
         self.stored = {}
         self.part_lengths = {}
+        self.init_calls = []
 
     def head(self, job_id, lease_token):
         return self.stored.get(job_id)
 
     def init_upload(self, job_id, lease_token, size, upload_id=""):
+        self.init_calls.append((job_id, lease_token, size, upload_id))
         return (upload_id or "upload-1", 1024 * 1024)
 
     def upload_part(self, job_id, lease_token, upload_id, part_number, file_path, offset, length):
@@ -231,6 +233,35 @@ class JobRunnerTests(unittest.TestCase):
         self.assertEqual(reconciling.batch_calls, 0)
         self.assertEqual(reconciling.upload_calls, 0)
         self.assertEqual(downloader.calls, 1)
+
+    def test_redownload_with_different_sha_clears_previous_upload_state(self):
+        # A previous attempt recorded a multipart upload for different file
+        # bytes. When the re-downloaded file's sha256 differs, the stale
+        # upload_id/parts must be cleared so init starts a fresh upload
+        # instead of resuming parts of the old file.
+        from runner.state import JobState
+
+        store = StateStore(self.config.state_dir)
+        seeded = JobState(
+            job_id="job-1",
+            stage="upload",
+            file_path=os.path.join(self.config.work_dir, "job-1", "missing.mp4"),
+            file_size=999,
+            file_sha256="old-file-sha256",
+            title="Old title",
+            duration_sec=12.0,
+            upload_id="stale-upload",
+            upload_part_size=1024 * 1024,
+            uploaded_parts={"1": "etag-old"},
+        )
+        store.save(seeded)
+
+        uploader = FakeUploader()
+        runner = self.make_runner(FakeWorker(), FakeDownloader(), uploader, FakeTryPost())
+
+        self.assertEqual(runner.run_job(make_job()), "done")
+        self.assertEqual(uploader.init_calls[0][3], "")
+        self.assertEqual(uploader.upload_calls, 1)
 
     def test_lease_loss_stops_before_any_side_effects(self):
         worker = FakeWorker(progress_ok=False)

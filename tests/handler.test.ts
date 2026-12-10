@@ -16,7 +16,17 @@ import type {
 class FakeRepo implements JobRepo {
   jobs = new Map<string, JobRecord>();
   byUpdateIndex = new Map<string, string>();
+  stateValues = new Map<string, { value: string; updatedAt: number }>();
   private counter = 0;
+
+  async getState(key: string): Promise<{ value: string; updatedAt: number } | null> {
+    const entry = this.stateValues.get(key);
+    return entry === undefined ? null : { ...entry };
+  }
+
+  async setState(key: string, value: string): Promise<void> {
+    this.stateValues.set(key, { value, updatedAt: Math.floor(Date.now() / 1000) });
+  }
 
   async enqueue(input: EnqueueInput): Promise<{ job: JobRecord; inserted: boolean }> {
     const key = `${input.updateId}:${input.urlIndex}`;
@@ -140,6 +150,8 @@ interface FakeObject {
 
 class FakeMultipart {
   parts = new Map<number, Uint8Array>();
+  /** Mirrors real R2: a dead upload still resumes, then part/complete throw. */
+  dead = false;
 
   constructor(
     private r2: FakeR2,
@@ -148,14 +160,34 @@ class FakeMultipart {
     private metadata: Record<string, string>,
   ) {}
 
-  async uploadPart(partNumber: number, value: ArrayBuffer): Promise<{ etag: string }> {
-    this.parts.set(partNumber, new Uint8Array(value));
+  private noSuchUpload(): Error {
+    return Object.assign(
+      new Error("NoSuchUpload: The specified multipart upload does not exist (10024)"),
+      { code: 10_024 },
+    );
+  }
+
+  async uploadPart(
+    partNumber: number,
+    value: ArrayBuffer | ReadableStream,
+  ): Promise<{ etag: string }> {
+    if (this.dead) {
+      throw this.noSuchUpload();
+    }
+    const bytes =
+      "byteLength" in value
+        ? new Uint8Array(value)
+        : new Uint8Array(await new Response(value).arrayBuffer());
+    this.parts.set(partNumber, bytes);
     return { etag: `etag-${partNumber}` };
   }
 
   async complete(
     parts: Array<{ partNumber: number; etag: string }>,
   ): Promise<FakeObject> {
+    if (this.dead) {
+      throw this.noSuchUpload();
+    }
     let size = 0;
     for (const part of [...parts].sort((a, b) => a.partNumber - b.partNumber)) {
       size += this.parts.get(part.partNumber)?.length ?? 0;
@@ -171,7 +203,9 @@ class FakeMultipart {
   }
 
   async abort(): Promise<void> {
-    this.r2.aborted.push(this.uploadId);
+    if (!this.dead) {
+      this.r2.aborted.push(this.uploadId);
+    }
     this.r2.uploads.delete(this.uploadId);
   }
 }
@@ -205,10 +239,14 @@ class FakeR2 {
     return multipart;
   }
 
+  // Real R2 resume never validates the uploadId: it returns a handle and a
+  // dead upload only fails later at uploadPart/complete with NoSuchUpload.
   async resumeMultipartUpload(key: string, uploadId: string): Promise<FakeMultipart> {
     const multipart = this.uploads.get(uploadId);
     if (!multipart || multipart.key !== key) {
-      throw new Error("unknown upload");
+      const dead = new FakeMultipart(this, key, uploadId, {});
+      dead.dead = true;
+      return dead;
     }
     return multipart;
   }
@@ -647,6 +685,45 @@ describe("setup page, /id and /start", () => {
     expect(body).not.toContain("999:REAL_TOKEN");
   });
 
+  test("/setup is throttled for about an hour, then calls again; a token change calls at once", async () => {
+    const { app, repo, ctx, webhookCalls } = makeApp();
+    await app.fetch(new Request("https://worker.test/setup"), ctx);
+    await app.fetch(new Request("https://worker.test/setup"), ctx);
+    await app.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(webhookCalls.length).toBe(1);
+
+    // Backdate the recorded success by two hours: the next visit re-registers.
+    for (const entry of repo.stateValues.values()) {
+      entry.updatedAt -= 7200;
+    }
+    await app.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(webhookCalls.length).toBe(2);
+
+    // Same stored success, different bot token: fingerprint differs, so the
+    // webhook is registered again immediately.
+    const changedCalls: Array<{ url: string; secret: string }> = [];
+    const changed = createApp({
+      config: {
+        webhookSecret: "whsec",
+        botToken: "999:CHANGED_TOKEN",
+        runnerSecret: "runner-secret",
+        allowedUserIds: new Set(["42"]),
+        leaseSeconds: 1800,
+        maxAttempts: 3,
+      },
+      repo,
+      setWebhook: async (url: string, secret: string) => {
+        changedCalls.push({ url, secret });
+        return { ok: true };
+      },
+      sendMessage: async () => ({ ok: true }),
+    });
+    await changed.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(changedCalls.length).toBe(1);
+    await changed.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(changedCalls.length).toBe(1);
+  });
+
   test("/id answers a non-allowlisted sender with only their own ID and enqueues nothing", async () => {
     const { app, repo, sent, ctx, flush } = makeApp();
     const update = {
@@ -751,6 +828,7 @@ describe("runner upload through the Worker into R2", () => {
     expect(r2.objects.get("jobs/job-1/video.mp4")?.size).toBe(11);
     expect(r2.objects.get("jobs/job-1/video.mp4")?.customMetadata).toEqual({
       "job-id": "job-1",
+      "declared-size": "11",
     });
 
     const statusAfter = await app.fetch(
@@ -767,7 +845,7 @@ describe("runner upload through the Worker into R2", () => {
     } = await statusAfter.json();
     expect(statusBody.exists).toBe(true);
     expect(statusBody.size).toBe(11);
-    expect(statusBody.metadata).toEqual({ "job-id": "job-1" });
+    expect(statusBody.metadata).toEqual({ "job-id": "job-1", "declared-size": "11" });
   });
 
   test("wrong lease token is fenced with 409 on init and part", async () => {
@@ -825,12 +903,180 @@ describe("runner upload through the Worker into R2", () => {
           authorization: "Bearer runner-secret",
           "x-lease-token": "lease-1",
           "x-upload-id": uploadId,
+          // The real runner always sends Content-Length; Bun's Request
+          // does not add one for a string body, so set it explicitly.
+          "content-length": String(UPLOAD_PART_SIZE_BYTES + 1),
         },
         body: "x".repeat(UPLOAD_PART_SIZE_BYTES + 1),
       }),
       ctx,
     );
     expect(part.status).toBe(413);
+  });
+
+  test("dead multipart upload: part returns 409 unknown_upload, not 502", async () => {
+    const { app, ctx, r2 } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    // Server-side the upload was aborted/expired; resume still returns a
+    // handle (real R2 behavior) whose uploadPart throws NoSuchUpload.
+    r2.uploads.delete(uploadId);
+
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+        },
+        body: "hello-video",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(409);
+    expect(await part.json()).toEqual({ ok: false, error: "unknown_upload" });
+  });
+
+  test("dead multipart upload: complete returns 409 unknown_upload, not 502", async () => {
+    const { app, ctx, r2 } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+        },
+        body: "hello-video",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(200);
+    r2.uploads.delete(uploadId);
+
+    const complete = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/complete", {
+        leaseToken: "lease-1",
+        uploadId,
+        parts: [{ partNumber: 1, etag: "etag-1" }],
+      }),
+      ctx,
+    );
+    expect(complete.status).toBe(409);
+    expect(await complete.json()).toEqual({ ok: false, error: "unknown_upload" });
+  });
+
+  test("partNumber beyond the declared size cap is rejected", async () => {
+    const { app, ctx } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=2", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+        },
+        body: "x",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(422);
+  });
+
+  test("part shorter than the declared size expects is rejected", async () => {
+    const { app, ctx } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+          "content-length": "5",
+        },
+        body: "hello",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(422);
+  });
+
+  test("complete whose object size differs from the declared size deletes the object and returns 422", async () => {
+    const { app, ctx, r2 } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+        },
+        body: "hello-video",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(200);
+
+    // Listing the same part twice makes the fake object 22 bytes, not the
+    // declared 11: the Worker must refuse and delete the stored object.
+    const complete = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/complete", {
+        leaseToken: "lease-1",
+        uploadId,
+        parts: [
+          { partNumber: 1, etag: "etag-1" },
+          { partNumber: 1, etag: "etag-1" },
+        ],
+      }),
+      ctx,
+    );
+    expect(complete.status).toBe(422);
+    expect(r2.objects.has("jobs/job-1/video.mp4")).toBe(false);
+    expect(r2.deleted).toContain("jobs/job-1/video.mp4");
   });
 });
 
@@ -873,5 +1119,21 @@ describe("scheduled sweep", () => {
     expect(r2.aborted).toEqual([stale.uploadId]);
     expect(r2.uploads.has(fresh.uploadId)).toBe(true);
     expect(sent.map((m) => m.text).join("\n")).toContain("Could not post that video");
+  });
+
+  test("cron does not abort a fresh multipart upload just because a completed object exists at its key", async () => {
+    const { app, repo, r2 } = makeApp();
+    r2.objects.set("jobs/job-1/video.mp4", {
+      size: 10,
+      customMetadata: { "job-id": "job-1" },
+      uploaded: new Date(),
+    });
+    const live = await r2.createMultipartUpload("jobs/job-1/video.mp4");
+
+    await app.scheduled({ waitUntil: () => {} });
+
+    expect(r2.aborted).not.toContain(live.uploadId);
+    expect(r2.uploads.has(live.uploadId)).toBe(true);
+    expect(repo.jobs.size).toBe(0);
   });
 });

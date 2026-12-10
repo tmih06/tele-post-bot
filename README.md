@@ -20,7 +20,10 @@ Everything runs on free tiers:
 
 1. **Turn on R2 once, then click the Deploy button above.** In the
    Cloudflare dashboard, open **R2** in the left menu and enable it (the
-   free tier is enough; you do not need to create a bucket). Click
+   free tier is enough; you do not need to create a bucket). Enabling R2
+   takes you through a checkout where you add a payment method — usage
+   under the free quota costs nothing, you only pay if you ever go over
+   the quota. Click
    **Deploy to Cloudflare** and fill in the three values it asks for:
    your Telegram bot token (from [@BotFather](https://t.me/BotFather) →
    `/newbot`), your numeric Telegram ID (any "my ID" Telegram bot can
@@ -137,7 +140,8 @@ cd tele-post-bot
 bun install
 bun x wrangler login
 
-# Turn on R2 once in the Cloudflare dashboard (R2 menu), then create the
+# Turn on R2 once in the Cloudflare dashboard (R2 menu; enabling it asks
+# for a payment method at checkout, free under the quota), then create the
 # database (paste the printed database_id into wrangler.jsonc). The bucket
 # is created by `wrangler deploy` from the r2_buckets binding.
 bun x wrangler d1 create tele-post-bot

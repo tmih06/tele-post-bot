@@ -38,7 +38,10 @@ export interface R2ObjectLike {
 
 export interface R2MultipartUploadLike {
   uploadId: string;
-  uploadPart(partNumber: number, value: ArrayBuffer): Promise<{ etag: string }>;
+  uploadPart(
+    partNumber: number,
+    value: ArrayBuffer | ReadableStream,
+  ): Promise<{ etag: string }>;
   complete(parts: Array<{ partNumber: number; etag: string }>): Promise<R2ObjectLike>;
   abort(): Promise<void>;
 }
@@ -72,6 +75,9 @@ export const UPLOAD_PART_SIZE_BYTES = 16 * 1024 * 1024;
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_PARTS_WITHOUT_DECLARED = Math.ceil(MAX_UPLOAD_BYTES / UPLOAD_PART_SIZE_BYTES);
+const SETUP_STATE_KEY = "setup-webhook";
+const SETUP_THROTTLE_SECONDS = 3600;
 
 export interface AppDeps {
   config: AppConfig;
@@ -113,6 +119,66 @@ function escapeHtml(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Real R2 `resumeMultipartUpload` never validates the uploadId: a dead
+ * (aborted/expired) upload only fails at uploadPart/complete with a
+ * NoSuchUpload error (code 10024). Detect that shape so the upload
+ * endpoints can answer 409 unknown_upload and the runner restarts fresh.
+ */
+function errorText(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const record = error as { name?: unknown; code?: unknown; message?: unknown };
+    return [record.name, record.code, record.message]
+      .map((value) =>
+        typeof value === "string" || typeof value === "number" ? String(value) : "",
+      )
+      .join(" ");
+  }
+  return String(error);
+}
+
+function isNoSuchUpload(error: unknown): boolean {
+  const text = errorText(error).toLowerCase();
+  return (
+    text.includes("nosuchupload") ||
+    text.includes("10024") ||
+    text.includes("multipart upload does not exist")
+  );
+}
+
+/** Declared-size record key/value stored at upload init (`<uploadId>:<size>`). */
+function declaredStateKey(jobId: string): string {
+  return `upload-declared:${jobId}`;
+}
+
+function parseDeclaredState(value: string, uploadId: string): number | null {
+  const separator = value.indexOf(":");
+  if (separator <= 0) {
+    return null;
+  }
+  if (value.slice(0, separator) !== uploadId) {
+    return null;
+  }
+  const size = Number(value.slice(separator + 1));
+  return Number.isInteger(size) && size > 0 ? size : null;
+}
+
+function parseDeclaredMetadata(object: R2ObjectLike): number | null {
+  const raw = object.customMetadata?.["declared-size"];
+  if (raw === undefined || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const size = Number(raw);
+  return size > 0 ? size : null;
 }
 
 async function findMultipart(
@@ -250,19 +316,47 @@ export function createApp(deps: AppDeps): {
         "Webhook is not set yet: the TELEGRAM_BOT_TOKEN secret is missing on this Worker.";
     } else {
       const secret = await effectiveWebhookSecret();
+      // Throttle Telegram calls: /setup is a public GET, so repeat visits
+      // reuse the last successful registration for about an hour. The
+      // stored fingerprint covers token, origin, and secret, so a token
+      // (or URL) change re-registers immediately; failures never cache.
+      const fingerprint = await sha256Hex(
+        `tele-post-bot-setup-v1:${token}:${origin}:${secret ?? ""}`,
+      );
+      let cachedFresh = false;
       try {
-        const result =
-          deps.setWebhook !== undefined
-            ? await deps.setWebhook(`${origin}/telegram`, secret ?? "")
-            : await setTelegramWebhook(token, `${origin}/telegram`, secret ?? "");
-        statusLine = result.ok
-          ? "Webhook is set. Telegram will now send video links to this Worker."
-          : "Webhook could not be set" +
-            (result.description ? `: ${result.description}` : "") +
-            ". Check the TELEGRAM_BOT_TOKEN secret, then reload this page.";
+        const cached = await repo.getState(SETUP_STATE_KEY);
+        if (cached !== null && cached.value === fingerprint) {
+          const age = Math.floor(Date.now() / 1000) - cached.updatedAt;
+          cachedFresh = age < SETUP_THROTTLE_SECONDS;
+        }
       } catch {
-        statusLine =
-          "Webhook could not be set (network error talking to Telegram). Reload this page to retry.";
+        cachedFresh = false;
+      }
+      if (cachedFresh) {
+        statusLine = "Webhook is set. Telegram will now send video links to this Worker.";
+      } else {
+        try {
+          const result =
+            deps.setWebhook !== undefined
+              ? await deps.setWebhook(`${origin}/telegram`, secret ?? "")
+              : await setTelegramWebhook(token, `${origin}/telegram`, secret ?? "");
+          statusLine = result.ok
+            ? "Webhook is set. Telegram will now send video links to this Worker."
+            : "Webhook could not be set" +
+              (result.description ? `: ${result.description}` : "") +
+              ". Check the TELEGRAM_BOT_TOKEN secret, then reload this page.";
+          if (result.ok) {
+            try {
+              await repo.setState(SETUP_STATE_KEY, fingerprint);
+            } catch {
+              // Throttle state is best-effort; the webhook is still set.
+            }
+          }
+        } catch {
+          statusLine =
+            "Webhook could not be set (network error talking to Telegram). Reload this page to retry.";
+        }
       }
     }
     const html = [
@@ -522,6 +616,34 @@ export function createApp(deps: AppDeps): {
     return job;
   };
 
+  /** Declared total size recorded at init for this upload, if known. */
+  const declaredSizeFor = async (
+    jobId: string,
+    uploadId: string,
+  ): Promise<number | null> => {
+    try {
+      const record = await repo.getState(declaredStateKey(jobId));
+      if (record !== null) {
+        return parseDeclaredState(record.value, uploadId);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const rememberDeclaredSize = async (
+    jobId: string,
+    uploadId: string,
+    size: number,
+  ): Promise<void> => {
+    try {
+      await repo.setState(declaredStateKey(jobId), `${uploadId}:${size}`);
+    } catch {
+      // The R2 customMetadata copy still covers complete-time verification.
+    }
+  };
+
   const handleUploadInit = async (request: Request, jobId: string): Promise<Response> => {
     const r2 = deps.r2;
     if (r2 === undefined) {
@@ -544,9 +666,10 @@ export function createApp(deps: AppDeps): {
     if (multipart === null) {
       multipart = await r2.createMultipartUpload(job.r2Key, {
         httpMetadata: { contentType: "video/mp4" },
-        customMetadata: { "job-id": jobId },
+        customMetadata: { "job-id": jobId, "declared-size": String(size) },
       });
     }
+    await rememberDeclaredSize(jobId, multipart.uploadId, size);
     return json(200, { uploadId: multipart.uploadId, partSize: UPLOAD_PART_SIZE_BYTES });
   };
 
@@ -568,21 +691,54 @@ export function createApp(deps: AppDeps): {
       return json(422, { ok: false, error: "invalid_part_number" });
     }
     const uploadId = request.headers.get("x-upload-id") ?? "";
+    const declaredSize = await declaredSizeFor(jobId, uploadId);
+    const maxParts =
+      declaredSize !== null
+        ? Math.ceil(declaredSize / UPLOAD_PART_SIZE_BYTES)
+        : MAX_PARTS_WITHOUT_DECLARED;
+    if (partNumber > maxParts) {
+      return json(422, { ok: false, error: "part_number_out_of_range" });
+    }
+    const expectedLength =
+      declaredSize !== null
+        ? Math.min(
+            UPLOAD_PART_SIZE_BYTES,
+            declaredSize - (partNumber - 1) * UPLOAD_PART_SIZE_BYTES,
+          )
+        : null;
+    // Fast path when the client declares its length (the runner always
+    // does). A chunked body without Content-Length is streamed as-is and
+    // caught by the declared-size verification at complete time.
+    const lengthHeader = request.headers.get("content-length")?.trim() ?? "";
+    const contentLength = /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : null;
+    if (contentLength !== null) {
+      if (contentLength === 0) {
+        return json(422, { ok: false, error: "empty_part" });
+      }
+      if (contentLength > UPLOAD_PART_SIZE_BYTES) {
+        return json(413, { ok: false, error: "part_too_large" });
+      }
+      if (expectedLength !== null && contentLength !== expectedLength) {
+        return json(422, { ok: false, error: "size_mismatch" });
+      }
+    }
+    if (request.body === null) {
+      return json(422, { ok: false, error: "empty_part" });
+    }
     const multipart = await findMultipart(r2, job.r2Key, uploadId);
     if (multipart === null) {
       return json(409, { ok: false, error: "unknown_upload" });
     }
-    const buffer = await request.arrayBuffer();
-    if (buffer.byteLength === 0) {
-      return json(422, { ok: false, error: "empty_part" });
-    }
-    if (buffer.byteLength > UPLOAD_PART_SIZE_BYTES) {
-      return json(413, { ok: false, error: "part_too_large" });
-    }
     try {
-      const { etag } = await multipart.uploadPart(partNumber, buffer);
+      // Stream the body straight into R2: no 16 MiB buffering in the
+      // Worker. Do not pipeThrough a TransformStream: in wrangler dev
+      // (Miniflare) R2 rejects part uploads fed through one.
+      const { etag } = await multipart.uploadPart(partNumber, request.body);
       return json(200, { etag, partNumber });
-    } catch {
+    } catch (error) {
+      if (isNoSuchUpload(error)) {
+        return json(409, { ok: false, error: "unknown_upload" });
+      }
       return json(502, { ok: false, error: "upload_part_failed" });
     }
   };
@@ -624,20 +780,44 @@ export function createApp(deps: AppDeps): {
       parts.push({ partNumber, etag });
     }
     parts.sort((a, b) => a.partNumber - b.partNumber);
-    const multipart = await findMultipart(
-      r2,
-      job.r2Key,
-      stringField(body, "uploadId") ?? "",
-    );
+    const uploadId = stringField(body, "uploadId") ?? "";
+    const declaredSize = await declaredSizeFor(jobId, uploadId);
+    const maxParts =
+      declaredSize !== null
+        ? Math.ceil(declaredSize / UPLOAD_PART_SIZE_BYTES)
+        : MAX_PARTS_WITHOUT_DECLARED;
+    if (parts.some((part) => part.partNumber > maxParts)) {
+      return json(422, { ok: false, error: "part_number_out_of_range" });
+    }
+    const multipart = await findMultipart(r2, job.r2Key, uploadId);
     if (multipart === null) {
       return json(409, { ok: false, error: "unknown_upload" });
     }
+    let object: R2ObjectLike;
     try {
-      const object = await multipart.complete(parts);
-      return json(200, { ok: true, size: object.size, key: job.r2Key });
-    } catch {
+      object = await multipart.complete(parts);
+    } catch (error) {
+      if (isNoSuchUpload(error)) {
+        return json(409, { ok: false, error: "unknown_upload" });
+      }
       return json(502, { ok: false, error: "upload_complete_failed" });
     }
+    // The stored object must be exactly the size declared at init. A
+    // mismatch means a truncated or padded part slipped through (for
+    // example a chunked request with no Content-Length): delete the
+    // object instead of letting the runner post a corrupt video.
+    const expectedSize = declaredSize ?? parseDeclaredMetadata(object);
+    if (expectedSize !== null && object.size !== expectedSize) {
+      try {
+        await r2.delete([job.r2Key]);
+      } catch {
+        // Best effort: the 422 below still stops this upload.
+      }
+      await rememberDeclaredSize(jobId, uploadId, 0).catch(() => undefined);
+      return json(422, { ok: false, error: "size_mismatch" });
+    }
+    await rememberDeclaredSize(jobId, uploadId, 0).catch(() => undefined);
+    return json(200, { ok: true, size: object.size, key: job.r2Key });
   };
 
   const handleUploadStatus = async (
@@ -699,17 +879,13 @@ export function createApp(deps: AppDeps): {
       try {
         const listed = await r2.listMultipartUploads({ prefix: "jobs/" });
         for (const entry of listed.uploads) {
+          // Only age aborts a multipart upload. A completed object at the
+          // same (stable) key does NOT make the upload orphaned: a retry
+          // may legitimately be re-uploading over an earlier attempt's
+          // object, and aborting it here would kill a live upload.
           const stale =
             entry.initiated !== undefined && entry.initiated.getTime() < cutoff;
-          let orphaned = false;
-          if (!stale) {
-            try {
-              orphaned = (await r2.head(entry.key)) !== null;
-            } catch {
-              orphaned = false;
-            }
-          }
-          if (stale || orphaned) {
+          if (stale) {
             try {
               const multipart = await r2.resumeMultipartUpload(entry.key, entry.uploadId);
               await multipart.abort();

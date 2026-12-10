@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createD1JobRepo } from "../src/jobs.ts";
 
@@ -51,8 +51,13 @@ class FakeD1 {
 function makeRepo() {
   const db = new Database(":memory:");
   const root = join(import.meta.dir, "..");
-  db.exec(readFileSync(join(root, "migrations", "0001_init.sql"), "utf8"));
-  db.exec(readFileSync(join(root, "migrations", "0002_jobs_post_note.sql"), "utf8"));
+  const migrationDir = join(root, "migrations");
+  const names = readdirSync(migrationDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  for (const name of names) {
+    db.exec(readFileSync(join(migrationDir, name), "utf8"));
+  }
   const repo = createD1JobRepo(new FakeD1(db));
   return { db, repo };
 }
@@ -161,5 +166,16 @@ describe("D1 job repo claim/sweep edge cases", () => {
       retryable: true,
     });
     expect(pending?.status).toBe("pending");
+  });
+
+  test("worker state round-trips and overwrites by key", async () => {
+    const { repo } = makeRepo();
+    expect(await repo.getState("setup-webhook")).toBeNull();
+    await repo.setState("setup-webhook", "fingerprint-1");
+    const stored = await repo.getState("setup-webhook");
+    expect(stored?.value).toBe("fingerprint-1");
+    expect(typeof stored?.updatedAt).toBe("number");
+    await repo.setState("setup-webhook", "fingerprint-2");
+    expect((await repo.getState("setup-webhook"))?.value).toBe("fingerprint-2");
   });
 });

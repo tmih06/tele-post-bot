@@ -177,6 +177,11 @@ export interface ClaimedJob extends JobRecord {
   leaseToken: string;
 }
 
+export interface WorkerStateRecord {
+  value: string;
+  updatedAt: number;
+}
+
 export interface JobRepo {
   enqueue(input: EnqueueInput): Promise<{ job: JobRecord; inserted: boolean }>;
   getJob(jobId: string): Promise<JobRecord | null>;
@@ -185,6 +190,9 @@ export interface JobRepo {
   reportProgress(input: ProgressInput): Promise<JobRecord | null>;
   complete(input: CompleteInput): Promise<JobRecord | null>;
   fail(input: FailInput): Promise<JobRecord | null>;
+  /** Durable Worker state (setup throttle, declared upload sizes). */
+  getState(key: string): Promise<WorkerStateRecord | null>;
+  setState(key: string, value: string): Promise<void>;
 }
 
 function nowSeconds(): number {
@@ -449,6 +457,25 @@ export function createD1JobRepo(db: JobDatabase): JobRepo {
         input.error,
       );
       return toRecord(row);
+    },
+
+    async getState(key) {
+      const row = await db
+        .prepare("SELECT value, updated_at FROM worker_state WHERE key = ?")
+        .bind(key)
+        .first<{ value: string; updated_at: number }>();
+      return row === null ? null : { value: row.value, updatedAt: row.updated_at };
+    },
+
+    async setState(key, value) {
+      await db
+        .prepare(
+          `INSERT INTO worker_state (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(key, value, nowSeconds())
+        .run();
     },
   };
 }
