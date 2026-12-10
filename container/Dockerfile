@@ -49,7 +49,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
  && yt-dlp --version \
- && python -c "import boto3, yt_dlp; print('boto3', boto3.__version__); print('yt_dlp', yt_dlp.version.__version__)"
+ && python -c "import yt_dlp; print('yt_dlp', yt_dlp.version.__version__)"
 
 COPY runner ./runner
 COPY tests ./tests

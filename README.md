@@ -1,5 +1,7 @@
 # tele-post-bot (clipdrop)
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/tmih06/tele-post-bot)
+
 Send a video link to a Telegram bot. The bot downloads the video, stores it
 in Cloudflare R2 for 7 days, and posts it to your TryPost accounts. You get a
 Telegram reply at each step, or a clear error.
@@ -10,15 +12,40 @@ Everything runs on free tiers:
   webhook, allowlist, job queue in D1 (dedupe by `update_id`), runner API
   with leases, all Telegram replies.
 - **Runner** (one Docker container, arm64 or amd64, outbound only): polls
-  the Worker, runs yt-dlp/ffmpeg, uploads to R2 over the S3 API, posts to
-  TryPost. Runs on a VPS, a home machine, or anywhere Docker runs.
+  the Worker, runs yt-dlp/ffmpeg, streams the video to the Worker (which
+  writes it into its R2 bucket — the runner holds no storage keys), posts
+  to TryPost. Runs on a VPS, a home machine, or anywhere Docker runs.
+
+## Set up in 3 steps
+
+1. **Turn on R2 once, then click the Deploy button above.** In the
+   Cloudflare dashboard, open **R2** in the left menu and enable it (the
+   free tier is enough; you do not need to create a bucket). Click
+   **Deploy to Cloudflare** and fill in the three values it asks for:
+   your Telegram bot token (from [@BotFather](https://t.me/BotFather) →
+   `/newbot`), your numeric Telegram ID (any "my ID" Telegram bot can
+   tell you; once deployed you can also just message your bot `/id`), and
+   a long random **runner secret** you invent. The button creates the
+   database and bucket and deploys everything.
+2. **Run one command on your runner server.** Open
+   `https://<your-worker>.workers.dev/setup` in a browser — the page sets
+   the Telegram webhook and shows the exact install command with your
+   Worker address already filled in. Paste it into a terminal on the
+   machine that will download videos (a small VPS or a home computer with
+   Docker installed; the command is also shown in the manual setup
+   below). Answer its three prompts (your runner secret and TryPost API
+   key are hidden while you type).
+3. **Send a video link to your bot.** TikTok, YouTube, Instagram,
+   Facebook — the bot replies at each step with the result or a clear
+   error.
 
 ```mermaid
 flowchart LR
   U[You in Telegram] -->|video link| W[Worker<br/>webhook + D1 queue]
   W -->|claim with lease| R[Runner container]
   R -->|yt-dlp / ffmpeg| V[Video site]
-  R -->|S3 upload| R2[(R2 bucket<br/>7-day expiry)]
+  R -->|upload via Worker| W
+  W -->|R2 binding| R2[(R2 bucket<br/>7-day cron expiry)]
   R -->|POST /uploads, /posts/batch| TP[TryPost]
   R -->|progress / done / fail| W
   W -->|status replies| U
@@ -29,8 +56,10 @@ flowchart LR
 1. You send a message with one or more video links. Telegram entities are
    parsed (UTF-16 offsets), bare links are a fallback, and each URL becomes
    one job. Redelivered updates dedupe on `(update_id, url_index)`.
-2. Only Telegram user IDs in `ALLOWED_TELEGRAM_USER_IDS` are served. The
-   allowlist is mandatory: empty means deny everyone.
+2. Only Telegram user IDs in `ALLOWED_TELEGRAM_USER_IDS` are served for
+   video jobs. The allowlist is mandatory: empty means deny everyone —
+   except `/id` and `/start`, which always answer with the sender's own
+   Telegram ID (and nothing else).
 3. The runner claims the oldest pending job with a lease (30 min, renewed by
    progress reports). A lost/expired lease makes the job claimable again;
    after `MAX_ATTEMPTS` claims Worker marks it failed and tells you.
@@ -50,9 +79,13 @@ flowchart LR
    Guards: `MAX_FILE_BYTES` (default 950 MiB, also yt-dlp `--max-filesize`)
    and `MAX_DURATION_SEC` (default 3600).
 
-5. The file uploads to R2 at `jobs/<jobId>/video.mp4` (stable key, so
-   retries overwrite the same object). A bucket lifecycle rule expires
-   `jobs/` objects after 7 days.
+5. The runner streams the file to the Worker in parts (each well under
+   the 100 MB Free-plan request limit, authenticated with the runner
+   bearer plus the job lease token); the Worker writes it into R2 at
+   `jobs/<jobId>/video.mp4` (stable key, resumable per part). A daily
+   Worker cron deletes `jobs/` objects older than 7 days (a Deploy
+   button cannot set bucket lifecycle rules), aborts stale multipart
+   uploads, and expires dead jobs.
 6. The runner creates one TryPost upload, then one `POST /posts/batch`
    with that single `upload_token` shared as top-level media across all
    destinations, per-network settings filled in (TikTok `privacy_level`,
@@ -65,7 +98,9 @@ flowchart LR
 Each step records durable state before the next step starts:
 
 - **Download** reuses a recorded local file of the expected size.
-- **R2 upload** HEADs the stable key first and reuses a matching object.
+- **R2 upload** asks the Worker for the stable key first and reuses a
+  matching finished object; mid-upload retries resume the recorded
+  multipart upload from the last completed part.
 - **TryPost** records reconciliation anchors before the batch call
   (upload URL, media size + original filename, destination accounts,
   content, batch start time). The batch call is never blind-retried on
@@ -94,41 +129,34 @@ with Docker (for example a small Oracle VPS).
 
 ### 1. Worker and queue (Cloudflare)
 
+The Deploy button above does all of this automatically. Manual equivalent:
+
 ```bash
 git clone https://github.com/tmih06/tele-post-bot
 cd tele-post-bot
 bun install
 bun x wrangler login
 
-# Database and bucket
+# Turn on R2 once in the Cloudflare dashboard (R2 menu), then create the
+# database (paste the printed database_id into wrangler.jsonc). The bucket
+# is created by `wrangler deploy` from the r2_buckets binding.
 bun x wrangler d1 create tele-post-bot
-# Paste the printed database_id into wrangler.jsonc (d1_databases[0]).
 bun run db:migrate:remote
-bun x wrangler r2 bucket create tele-post-bot-videos
-bun run r2:lifecycle          # 7-day expiry rule on jobs/
 
 # Secrets (never commit these). RUNNER_SECRET: openssl rand -hex 32
 bun x wrangler secret put TELEGRAM_BOT_TOKEN
-bun x wrangler secret put TELEGRAM_WEBHOOK_SECRET   # any long random string
 bun x wrangler secret put RUNNER_SECRET
 bun x wrangler secret put ALLOWED_TELEGRAM_USER_IDS # your numeric Telegram ID(s), comma-separated
+# TELEGRAM_WEBHOOK_SECRET is optional: when unset, the Worker derives the
+# webhook secret from the bot token itself.
 
-bun run deploy
+bun run deploy   # applies D1 migrations, then deploys
 ```
 
-Then register the webhook. Enter the token and secret at prompts so they
-never appear in a typed command line or your shell history (`YOUR_WORKER`
-below is your `*.workers.dev` host, the only part to edit):
-
-```bash
-read -rsp "Telegram bot token: " BOT_TOKEN; echo
-read -rsp "Webhook secret: " WEBHOOK_SECRET; echo
-curl -s -H 'Content-Type: application/json' --data @- \
-  "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" <<EOF
-{"url":"https://YOUR_WORKER/telegram","secret_token":"${WEBHOOK_SECRET}","allowed_updates":["message"]}
-EOF
-unset BOT_TOKEN WEBHOOK_SECRET
-```
+Then open `https://<your-worker>.workers.dev/setup` in a browser: the page
+registers the Telegram webhook for its own address (safe to reload) and
+shows the one-command runner install for this Worker. No curl-with-token
+command needed; the page never prints secret values.
 
 For local development, copy `.dev.vars.example` to `.dev.vars`, fill it in,
 run `bun run db:migrate:local`, then `bun run dev`.
@@ -142,22 +170,25 @@ The runner makes outbound calls only. On a fresh VPS over SSH:
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"   # then log out/in
 
-# Get this repo onto the VPS:
-git clone https://github.com/tmih06/tele-post-bot
-cd tele-post-bot
-cp .env.example .env
-nano .env        # WORKER_BASE_URL, RUNNER_SECRET, TRYPOST_API_KEY, R2 keys
-docker compose up -d --build
-docker compose logs -f runner
+# One command (the /setup page shows this with your Worker URL filled in):
+bash <(curl -fsSL https://raw.githubusercontent.com/tmih06/tele-post-bot/main/scripts/install-runner.sh)
+# It clones/updates ~/tele-post-bot, asks for WORKER_BASE_URL, RUNNER_SECRET
+# and TRYPOST_API_KEY (secrets hidden while typing), writes .env mode 600,
+# and runs: docker compose up -d --build
+docker compose logs -f runner   # run inside ~/tele-post-bot to watch it
 ```
 
-R2 keys come from the Cloudflare dashboard (R2 → Manage API tokens). Keep
-`.env` on the host only; it is gitignored. The runner refuses to start
-while required values still contain the `.env.example` placeholders
-(`replace-me`, `YOUR_...`): fill in real values first. After editing
-`.env`, recreate the container with `docker compose up -d` — values from
-`env_file` are read when the container is created, so a plain restart
-keeps running with the old values.
+Manual equivalent: `git clone https://github.com/tmih06/tele-post-bot`,
+`cd tele-post-bot`, `cp runner.env.example .env`, fill in the three values
+(`WORKER_BASE_URL`, `RUNNER_SECRET`, `TRYPOST_API_KEY` — the runner needs
+nothing else), then `docker compose up -d --build`. Keep `.env` on the host
+only; it is gitignored. The runner refuses to start while required values
+still contain the `runner.env.example` placeholders (`replace-me`,
+`YOUR_...`): fill in real values first. After editing `.env`, recreate the
+container with `docker compose up -d` — values from `env_file` are read
+when the container is created, so a plain restart keeps running with the
+old values. Re-running the install command later updates the code and
+keeps your existing `.env` values (press Enter to keep each one).
 
 Optional: cookies for sites that demand login. Export a Netscape-format
 `cookies.txt` from your browser, put it at `./secrets/cookies.txt` on the
@@ -175,7 +206,7 @@ retry once through WARP after a block error.
 
 If a failure reply still names a bot wall, it tells you exactly which
 runner variables to set. Both knobs apply to yt-dlp traffic only — never
-to Worker, R2, or TryPost calls:
+to Worker or TryPost calls:
 
 - `PROXY_URL` (http or socks5) for all yt-dlp downloads, or per platform:
   `PROXY_URL_YOUTUBE`, `PROXY_URL_TIKTOK`, `PROXY_URL_INSTAGRAM`,
@@ -194,29 +225,29 @@ the usual cure for remaining bot walls.
 
 Worker (secrets via `wrangler secret put`, plain vars in `wrangler.jsonc`):
 
-| Name                        | Meaning                                                         |
-| --------------------------- | --------------------------------------------------------------- |
-| `TELEGRAM_BOT_TOKEN`        | Bot token (secret, Worker only)                                 |
-| `TELEGRAM_WEBHOOK_SECRET`   | Expected `secret_token` header (secret)                         |
-| `RUNNER_SECRET`             | Bearer token for runner API (secret)                            |
-| `ALLOWED_TELEGRAM_USER_IDS` | Comma-separated allowlist (secret, mandatory)                   |
-| `LEASE_SECONDS`             | Runner lease length, renewed per progress report (default 1800) |
-| `MAX_ATTEMPTS`              | Claims per job before terminal failure (default 3)              |
+| Name                        | Meaning                                                                  |
+| --------------------------- | ------------------------------------------------------------------------ |
+| `TELEGRAM_BOT_TOKEN`        | Bot token (secret, Worker only)                                          |
+| `TELEGRAM_WEBHOOK_SECRET`   | Optional webhook secret override; when unset, derived from the bot token |
+| `RUNNER_SECRET`             | Bearer token for runner API (secret)                                     |
+| `ALLOWED_TELEGRAM_USER_IDS` | Comma-separated allowlist (secret, mandatory)                            |
+| `LEASE_SECONDS`             | Runner lease length, renewed per progress report (default 1800)          |
+| `MAX_ATTEMPTS`              | Claims per job before terminal failure (default 3)                       |
 
-Runner (`.env`, see `.env.example` for every key):
+Runner (`.env`, see `runner.env.example` for every key; only the three
+required values are asked by the install command):
 
-| Name                                                                       | Meaning                                                                                                                                                                                                                                                      |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `WORKER_BASE_URL`, `RUNNER_SECRET`                                         | Worker API endpoint and token                                                                                                                                                                                                                                |
-| `TRYPOST_BASE_URL`                                                         | Default `https://app.trypost.it/api` (TryPost Cloud); override for self-hosted                                                                                                                                                                               |
-| `TRYPOST_API_KEY`                                                          | TryPost workspace API key (admin)                                                                                                                                                                                                                            |
-| `POST_MODE`                                                                | `draft` (default), `queue`, or `now`                                                                                                                                                                                                                         |
-| `TARGET_ACCOUNT_IDS`                                                       | Empty = all connected accounts that accept video                                                                                                                                                                                                             |
-| `TIKTOK_PRIVACY_LEVEL`                                                     | Optional override (`PUBLIC_TO_EVERYONE`, `SELF_ONLY`, ...); default validated against TikTok creator info                                                                                                                                                    |
-| `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | S3 API upload settings                                                                                                                                                                                                                                       |
-| `MAX_FILE_BYTES`, `MAX_DURATION_SEC`                                       | Download guards                                                                                                                                                                                                                                              |
-| `PROXY_URL`, `COOKIES_FILE`                                                | Optional yt-dlp-only egress/cookies; per-platform overrides `PROXY_URL_<PLATFORM>`, `COOKIES_FILE_<PLATFORM>` win (see bot-wall section above)                                                                                                               |
-| `WARP_ENABLED`, `WARP_PROXY_PORT`, `WARP_PROXY_URL`                        | In-container Cloudflare WARP proxy (default `socks5h://127.0.0.1:40000`): YouTube egress + block retry, loopback only. `WARP_PROXY_PORT` is the one knob for the loopback port (entrypoint and runner both use it); `WARP_PROXY_URL` overrides the whole URL |
+| Name                                                | Meaning                                                                                                                                                                                                                                                      |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `WORKER_BASE_URL`, `RUNNER_SECRET`                  | Worker API endpoint and token                                                                                                                                                                                                                                |
+| `TRYPOST_BASE_URL`                                  | Default `https://app.trypost.it/api` (TryPost Cloud); override for self-hosted                                                                                                                                                                               |
+| `TRYPOST_API_KEY`                                   | TryPost workspace API key (admin)                                                                                                                                                                                                                            |
+| `POST_MODE`                                         | `draft` (default), `queue`, or `now`                                                                                                                                                                                                                         |
+| `TARGET_ACCOUNT_IDS`                                | Empty = all connected accounts that accept video                                                                                                                                                                                                             |
+| `TIKTOK_PRIVACY_LEVEL`                              | Optional override (`PUBLIC_TO_EVERYONE`, `SELF_ONLY`, ...); default validated against TikTok creator info                                                                                                                                                    |
+| `MAX_FILE_BYTES`, `MAX_DURATION_SEC`                | Download guards                                                                                                                                                                                                                                              |
+| `PROXY_URL`, `COOKIES_FILE`                         | Optional yt-dlp-only egress/cookies; per-platform overrides `PROXY_URL_<PLATFORM>`, `COOKIES_FILE_<PLATFORM>` win (see bot-wall section above)                                                                                                               |
+| `WARP_ENABLED`, `WARP_PROXY_PORT`, `WARP_PROXY_URL` | In-container Cloudflare WARP proxy (default `socks5h://127.0.0.1:40000`): YouTube egress + block retry, loopback only. `WARP_PROXY_PORT` is the one knob for the loopback port (entrypoint and runner both use it); `WARP_PROXY_URL` overrides the whole URL |
 
 TryPost notes (from docs.trypost.it): 60 requests/minute per workspace,
 `Retry-After` on 429 is honoured by the runner, 409 is retried, upload
@@ -240,8 +271,8 @@ src/            Worker: handler.ts (routes), jobs.ts (D1 queue+leases),
                 telegram.ts (update parsing), source-url.ts, auth.ts
 migrations/     D1 schema (jobs + job_events)
 container/      Runner image: runner/ (poll, download, upload, post), tests/
-scripts/        r2-lifecycle.mjs (7-day rule via wrangler)
-docker-compose.yml, .env.example, .dev.vars.example
+scripts/        install-runner.sh (one-command runner setup)
+docker-compose.yml, runner.env.example, .dev.vars.example
 ```
 
 ## Security notes

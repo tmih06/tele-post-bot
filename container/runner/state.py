@@ -6,8 +6,10 @@ step starts, so a lease takeover or a process restart resumes instead of
 repeating side effects:
 
 - download: a recorded local file with a matching size is reused.
-- R2 upload: an object that already exists with the job metadata is reused
-  (checked with S3 HEAD, which also covers a different runner host).
+- R2 upload: a finished object that already exists with the job metadata
+  is reused (checked through the Worker status endpoint, which also covers
+  a different runner host); an in-progress multipart upload resumes from
+  the recorded upload id and per-part etags.
 - TryPost: once the batch call has started, its upload URL is recorded so a
   retry can reconcile against GET /posts instead of posting twice.
 """
@@ -54,6 +56,10 @@ class JobState:
     height: int = 0
     r2_key: str = ""
     uploaded: bool = False
+    # Worker-proxied R2 multipart upload progress (resumable per part).
+    upload_id: str = ""
+    upload_part_size: int = 0
+    uploaded_parts: dict = field(default_factory=dict)
     trypost: TryPostState = field(default_factory=TryPostState)
 
     @classmethod
@@ -71,6 +77,14 @@ class JobState:
             height=int(data.get("height", 0) or 0),
             r2_key=str(data.get("r2_key", "")),
             uploaded=bool(data.get("uploaded", False)),
+            upload_id=str(data.get("upload_id", "")),
+            upload_part_size=int(data.get("upload_part_size", 0) or 0),
+            uploaded_parts={
+                str(k): str(v)
+                for k, v in (data.get("uploaded_parts") or {}).items()
+            }
+            if isinstance(data.get("uploaded_parts"), dict)
+            else {},
             trypost=TryPostState(
                 phase=str(trypost_data.get("phase", "none")),
                 upload_url=str(trypost_data.get("upload_url", "")),

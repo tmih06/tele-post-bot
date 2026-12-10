@@ -3,6 +3,25 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "Job queue database. The deploy button creates it for you — leave the suggested name unless you already have a database by that name."
+      },
+      "VIDEOS": {
+        "description": "Video storage bucket. Turn on **R2** once in the Cloudflare dashboard (the free tier is enough) before deploying; the button then creates this bucket for you."
+      },
+      "TELEGRAM_BOT_TOKEN": {
+        "description": "Bot token from [@BotFather](https://t.me/BotFather): open a chat with it, send `/newbot`, and copy the token it gives you."
+      },
+      "ALLOWED_TELEGRAM_USER_IDS": {
+        "description": "Your numeric Telegram ID (only you can use the bot). Get it from any Telegram bot that shows your ID, or deploy first, message your bot `/id`, then add the number it replies with here."
+      },
+      "RUNNER_SECRET": {
+        "description": "A long random password you invent (32+ characters). You will type this same value when the runner install command asks. Generate one with `openssl rand -hex 32` if you have a terminal."
+      }
+    }
+  },
   "scripts": {
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",
@@ -10,10 +29,9 @@
     "fmt": "vp fmt",
     "test": "bun test tests",
     "typecheck": "tsc --noEmit",
-    "deploy": "wrangler deploy",
-    "db:migrate:local": "wrangler d1 migrations apply tele-post-bot --local",
-    "db:migrate:remote": "wrangler d1 migrations apply tele-post-bot --remote",
-    "r2:lifecycle": "bun scripts/r2-lifecycle.mjs",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "docker:build": "docker build -f container/Dockerfile -t tele-post-bot-runner:latest container",
     "docker:test": "docker build -f container/Dockerfile -t tele-post-bot-runner:latest container && docker run --rm --entrypoint python tele-post-bot-runner:latest -m unittest discover -s /app/tests -v",
     "compose:config": "docker compose config"

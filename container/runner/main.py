@@ -22,7 +22,7 @@ from .config import RunnerConfig
 from .downloader import Downloader
 from .jobrunner import JobRunner
 from .state import StateStore
-from .uploader import R2Uploader
+from .uploader import WorkerR2Uploader
 from .worker_client import WorkerClient, WorkerUnavailable
 
 ALIVE_FILE = "/tmp/runner-alive"
@@ -110,7 +110,7 @@ def build_runner(config: RunnerConfig) -> JobRunner:
         config=config,
         worker=worker,
         downloader=Downloader(config),
-        uploader=R2Uploader(config),
+        uploader=WorkerR2Uploader(config),
         state_store=StateStore(config.state_dir),
     )
 

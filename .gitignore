@@ -6,7 +6,7 @@ dist/
 !.dev.vars.example
 .env
 .env.*
-!.env.example
+!runner.env.example
 cookies*.txt
 secrets/
 state/

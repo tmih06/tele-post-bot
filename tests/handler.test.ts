@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createApp } from "../src/handler.ts";
+import { UPLOAD_PART_SIZE_BYTES, createApp } from "../src/handler.ts";
+import { deriveWebhookSecret } from "../src/telegram-api.ts";
 import type { AppDeps } from "../src/handler.ts";
 import type {
   ClaimedJob,
@@ -131,18 +132,146 @@ class FakeRepo implements JobRepo {
   }
 }
 
+interface FakeObject {
+  size: number;
+  customMetadata: Record<string, string>;
+  uploaded: Date;
+}
+
+class FakeMultipart {
+  parts = new Map<number, Uint8Array>();
+
+  constructor(
+    private r2: FakeR2,
+    readonly key: string,
+    readonly uploadId: string,
+    private metadata: Record<string, string>,
+  ) {}
+
+  async uploadPart(partNumber: number, value: ArrayBuffer): Promise<{ etag: string }> {
+    this.parts.set(partNumber, new Uint8Array(value));
+    return { etag: `etag-${partNumber}` };
+  }
+
+  async complete(
+    parts: Array<{ partNumber: number; etag: string }>,
+  ): Promise<FakeObject> {
+    let size = 0;
+    for (const part of [...parts].sort((a, b) => a.partNumber - b.partNumber)) {
+      size += this.parts.get(part.partNumber)?.length ?? 0;
+    }
+    const object: FakeObject = {
+      size,
+      customMetadata: this.metadata,
+      uploaded: new Date(),
+    };
+    this.r2.objects.set(this.key, object);
+    this.r2.uploads.delete(this.uploadId);
+    return object;
+  }
+
+  async abort(): Promise<void> {
+    this.r2.aborted.push(this.uploadId);
+    this.r2.uploads.delete(this.uploadId);
+  }
+}
+
+class FakeR2 {
+  objects = new Map<string, FakeObject>();
+  uploads = new Map<string, FakeMultipart>();
+  initiated = new Map<string, Date>();
+  aborted: Array<string> = [];
+  deleted: Array<string> = [];
+  private counter = 0;
+
+  async head(key: string): Promise<FakeObject | null> {
+    return this.objects.get(key) ?? null;
+  }
+
+  async createMultipartUpload(
+    key: string,
+    options?: { customMetadata?: Record<string, string> },
+  ): Promise<FakeMultipart> {
+    this.counter += 1;
+    const uploadId = `up-${this.counter}`;
+    const multipart = new FakeMultipart(
+      this,
+      key,
+      uploadId,
+      options?.customMetadata ?? {},
+    );
+    this.uploads.set(uploadId, multipart);
+    this.initiated.set(uploadId, new Date());
+    return multipart;
+  }
+
+  async resumeMultipartUpload(key: string, uploadId: string): Promise<FakeMultipart> {
+    const multipart = this.uploads.get(uploadId);
+    if (!multipart || multipart.key !== key) {
+      throw new Error("unknown upload");
+    }
+    return multipart;
+  }
+
+  async list(options?: { prefix?: string }): Promise<{
+    objects: Array<{ key: string; uploaded: Date }>;
+    truncated: boolean;
+  }> {
+    const prefix = options?.prefix ?? "";
+    const objects: Array<{ key: string; uploaded: Date }> = [];
+    for (const [key, object] of this.objects.entries()) {
+      if (key.startsWith(prefix)) {
+        objects.push({ key, uploaded: object.uploaded });
+      }
+    }
+    return { objects, truncated: false };
+  }
+
+  async delete(keys: Array<string>): Promise<void> {
+    for (const key of keys) {
+      this.objects.delete(key);
+      this.deleted.push(key);
+    }
+  }
+
+  async listMultipartUploads(options?: { prefix?: string }): Promise<{
+    uploads: Array<{ key: string; uploadId: string; initiated: Date }>;
+  }> {
+    const prefix = options?.prefix ?? "";
+    const uploads: Array<{ key: string; uploadId: string; initiated: Date }> = [];
+    for (const multipart of this.uploads.values()) {
+      if (multipart.key.startsWith(prefix)) {
+        uploads.push({
+          key: multipart.key,
+          uploadId: multipart.uploadId,
+          initiated: this.initiated.get(multipart.uploadId) ?? new Date(),
+        });
+      }
+    }
+    return { uploads };
+  }
+}
+
 function makeApp() {
   const repo = new FakeRepo();
   const sent: Array<{ chatId: string; text: string }> = [];
+  const r2 = new FakeR2();
+  const webhookCalls: Array<{ url: string; secret: string }> = [];
   const deps: AppDeps = {
     config: {
       webhookSecret: "whsec",
+      botToken: "123:FAKE_TOKEN",
       runnerSecret: "runner-secret",
       allowedUserIds: new Set(["42"]),
       leaseSeconds: 1800,
       maxAttempts: 3,
     },
     repo,
+    r2,
+    setWebhook: async (url: string, secret: string) => {
+      webhookCalls.push({ url, secret });
+      return { ok: true };
+    },
     sendMessage: async (chatId: string, text: string) => {
       sent.push({ chatId, text });
       return { ok: true };
@@ -158,7 +287,7 @@ function makeApp() {
   const flush = async () => {
     await Promise.all(pending.splice(0));
   };
-  return { app, repo, sent, ctx, flush };
+  return { app, repo, sent, ctx, flush, r2, webhookCalls };
 }
 
 function webhookRequest(body: unknown, secret = "whsec"): Request {
@@ -472,5 +601,277 @@ describe("runner API", () => {
     expect(terminal.status).toBe(200);
     expect(sent[0]?.text).toContain("Could not post that video (download)");
     expect(sent[0]?.text).toContain("That link is private.");
+  });
+});
+
+describe("setup page, /id and /start", () => {
+  test("GET /setup registers the webhook for its own origin and shows the runner command without secrets", async () => {
+    const { app, ctx, webhookCalls } = makeApp();
+    const response = await app.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(webhookCalls).toEqual([
+      { url: "https://worker.test/telegram", secret: "whsec" },
+    ]);
+    expect(body).toContain("WORKER_BASE_URL=https://worker.test");
+    expect(body).toContain("install-runner.sh");
+    expect(body).not.toContain("123:FAKE_TOKEN");
+    expect(body).not.toContain("runner-secret");
+  });
+
+  test("/setup derives the webhook secret from the bot token when none is configured", async () => {
+    const repo = new FakeRepo();
+    const webhookCalls: Array<{ url: string; secret: string }> = [];
+    const app = createApp({
+      config: {
+        webhookSecret: undefined,
+        botToken: "999:REAL_TOKEN",
+        runnerSecret: "runner-secret",
+        allowedUserIds: new Set(["42"]),
+        leaseSeconds: 1800,
+        maxAttempts: 3,
+      },
+      repo,
+      setWebhook: async (url: string, secret: string) => {
+        webhookCalls.push({ url, secret });
+        return { ok: true };
+      },
+      sendMessage: async () => ({ ok: true }),
+    });
+    const ctx = { waitUntil: () => {} };
+    const response = await app.fetch(new Request("https://worker.test/setup"), ctx);
+    expect(response.status).toBe(200);
+    expect(webhookCalls[0]?.secret).toBe(await deriveWebhookSecret("999:REAL_TOKEN"));
+    expect(webhookCalls[0]?.secret).not.toContain("REAL_TOKEN");
+    const body = await response.text();
+    expect(body).not.toContain("999:REAL_TOKEN");
+  });
+
+  test("/id answers a non-allowlisted sender with only their own ID and enqueues nothing", async () => {
+    const { app, repo, sent, ctx, flush } = makeApp();
+    const update = {
+      update_id: 9200,
+      message: {
+        message_id: 11,
+        chat: { id: 555 },
+        from: { id: 777 },
+        text: "/id",
+      },
+    };
+    const response = await app.fetch(webhookRequest(update), ctx);
+    await flush();
+    expect(response.status).toBe(200);
+    expect(repo.jobs.size).toBe(0);
+    expect(sent.map((m) => m.text)).toEqual(["Your Telegram ID: 777"]);
+  });
+
+  test("/start@botname also answers with the sender ID", async () => {
+    const { app, repo, sent, ctx, flush } = makeApp();
+    const update = {
+      update_id: 9201,
+      message: {
+        message_id: 12,
+        chat: { id: 555 },
+        from: { id: 42 },
+        text: "/start@tele_post_bot",
+      },
+    };
+    await app.fetch(webhookRequest(update), ctx);
+    await flush();
+    expect(repo.jobs.size).toBe(0);
+    expect(sent.map((m) => m.text)).toEqual(["Your Telegram ID: 42"]);
+  });
+});
+
+async function claimedJob() {
+  const made = makeApp();
+  await made.app.fetch(webhookRequest(VIDEO_UPDATE), made.ctx);
+  await made.app.fetch(runnerRequest("/runner/claim", { runnerId: "r1" }), made.ctx);
+  await made.flush();
+  made.sent.length = 0;
+  return made;
+}
+
+function uploadRequest(path: string, init: RequestInit): Request {
+  return new Request(`https://worker.test${path}`, init);
+}
+
+describe("runner upload through the Worker into R2", () => {
+  test("init/part/complete stores the object and status reports it", async () => {
+    const { app, ctx, r2 } = await claimedJob();
+
+    const statusBefore = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/status", {
+        method: "GET",
+        headers: { authorization: "Bearer runner-secret", "x-lease-token": "lease-1" },
+      }),
+      ctx,
+    );
+    expect(statusBefore.status).toBe(200);
+    expect(await statusBefore.json()).toEqual({ exists: false });
+
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    expect(init.status).toBe(200);
+    const initBody: { uploadId: string; partSize: number } = await init.json();
+    expect(initBody.uploadId).toBe("up-1");
+    expect(initBody.partSize).toBe(UPLOAD_PART_SIZE_BYTES);
+
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": "up-1",
+          "content-type": "application/octet-stream",
+        },
+        body: "hello-video",
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(200);
+    expect(await part.json()).toEqual({ etag: "etag-1", partNumber: 1 });
+
+    const complete = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/complete", {
+        leaseToken: "lease-1",
+        uploadId: "up-1",
+        parts: [{ partNumber: 1, etag: "etag-1" }],
+      }),
+      ctx,
+    );
+    expect(complete.status).toBe(200);
+    expect(r2.objects.get("jobs/job-1/video.mp4")?.size).toBe(11);
+    expect(r2.objects.get("jobs/job-1/video.mp4")?.customMetadata).toEqual({
+      "job-id": "job-1",
+    });
+
+    const statusAfter = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/status", {
+        method: "GET",
+        headers: { authorization: "Bearer runner-secret", "x-lease-token": "lease-1" },
+      }),
+      ctx,
+    );
+    const statusBody: {
+      exists: boolean;
+      size?: number;
+      metadata?: Record<string, string>;
+    } = await statusAfter.json();
+    expect(statusBody.exists).toBe(true);
+    expect(statusBody.size).toBe(11);
+    expect(statusBody.metadata).toEqual({ "job-id": "job-1" });
+  });
+
+  test("wrong lease token is fenced with 409 on init and part", async () => {
+    const { app, ctx } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "other-lease",
+        size: 11,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    expect(init.status).toBe(409);
+
+    const made = await claimedJob();
+    const initOk = await made.app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: 11,
+        uploadId: "",
+      }),
+      made.ctx,
+    );
+    const { uploadId } = await initOk.json<{ uploadId: string }>();
+    const part = await made.app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "stale-lease",
+          "x-upload-id": uploadId,
+        },
+        body: "hello-video",
+      }),
+      made.ctx,
+    );
+    expect(part.status).toBe(409);
+  });
+
+  test("oversized part is rejected", async () => {
+    const { app, ctx } = await claimedJob();
+    const init = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/upload/init", {
+        leaseToken: "lease-1",
+        size: UPLOAD_PART_SIZE_BYTES + 1,
+        uploadId: "",
+      }),
+      ctx,
+    );
+    const { uploadId } = await init.json<{ uploadId: string }>();
+    const part = await app.fetch(
+      uploadRequest("/runner/jobs/job-1/upload/part?partNumber=1", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer runner-secret",
+          "x-lease-token": "lease-1",
+          "x-upload-id": uploadId,
+        },
+        body: "x".repeat(UPLOAD_PART_SIZE_BYTES + 1),
+      }),
+      ctx,
+    );
+    expect(part.status).toBe(413);
+  });
+});
+
+describe("scheduled sweep", () => {
+  test("cron fails dead jobs, deletes objects older than 7 days, aborts old multipart uploads", async () => {
+    const { app, repo, sent, r2 } = makeApp();
+    await app.fetch(webhookRequest(VIDEO_UPDATE), { waitUntil: () => {} });
+    await app.fetch(runnerRequest("/runner/claim", { runnerId: "r1" }), {
+      waitUntil: () => {},
+    });
+    const job = repo.jobs.get("job-1");
+    expect(job).toBeDefined();
+    repo.sweepExpired = async () => [job as JobRecord];
+
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    r2.objects.set("jobs/old/video.mp4", {
+      size: 10,
+      customMetadata: { "job-id": "old" },
+      uploaded: eightDaysAgo,
+    });
+    r2.objects.set("jobs/new/video.mp4", {
+      size: 10,
+      customMetadata: { "job-id": "new" },
+      uploaded: new Date(),
+    });
+    const stale = await r2.createMultipartUpload("jobs/stale/video.mp4");
+    r2.initiated.set(stale.uploadId, eightDaysAgo);
+    const fresh = await r2.createMultipartUpload("jobs/fresh/video.mp4");
+
+    const pending: Array<Promise<unknown>> = [];
+    await app.scheduled({
+      waitUntil(promise: Promise<unknown>) {
+        pending.push(promise);
+      },
+    });
+    await Promise.all(pending.splice(0));
+
+    expect(r2.deleted).toEqual(["jobs/old/video.mp4"]);
+    expect(r2.objects.has("jobs/new/video.mp4")).toBe(true);
+    expect(r2.aborted).toEqual([stale.uploadId]);
+    expect(r2.uploads.has(fresh.uploadId)).toBe(true);
+    expect(sent.map((m) => m.text).join("\n")).toContain("Could not post that video");
   });
 });

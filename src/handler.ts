@@ -17,18 +17,70 @@ import type { ClaimedJob, JobRecord, JobRepo, JobStage } from "./jobs.ts";
 import { extractUrlsAndCaption, parseUpdate } from "./telegram.ts";
 import type { TelegramMessage } from "./telegram.ts";
 import { validateSourceUrl } from "./source-url.ts";
+import { deriveWebhookSecret, setTelegramWebhook } from "./telegram-api.ts";
 
 export interface AppConfig {
   webhookSecret: string | undefined;
+  /** Bot token, when the Worker should derive its webhook secret / run /setup. */
+  botToken?: string;
   runnerSecret: string | undefined;
   allowedUserIds: Set<string>;
   leaseSeconds: number;
   maxAttempts: number;
 }
 
+/** Minimal R2 surface the upload endpoints and cron sweep need. */
+export interface R2ObjectLike {
+  size: number;
+  customMetadata?: Record<string, string>;
+  uploaded?: Date;
+}
+
+export interface R2MultipartUploadLike {
+  uploadId: string;
+  uploadPart(partNumber: number, value: ArrayBuffer): Promise<{ etag: string }>;
+  complete(parts: Array<{ partNumber: number; etag: string }>): Promise<R2ObjectLike>;
+  abort(): Promise<void>;
+}
+
+export interface R2BucketLike {
+  head(key: string): Promise<R2ObjectLike | null>;
+  createMultipartUpload(
+    key: string,
+    options?: {
+      httpMetadata?: { contentType?: string };
+      customMetadata?: Record<string, string>;
+    },
+  ): Promise<R2MultipartUploadLike>;
+  resumeMultipartUpload(
+    key: string,
+    uploadId: string,
+  ): R2MultipartUploadLike | Promise<R2MultipartUploadLike>;
+  list(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<{
+    objects: Array<{ key: string; uploaded?: Date }>;
+    truncated: boolean;
+    cursor?: string;
+  }>;
+  delete(keys: Array<string>): Promise<void>;
+  listMultipartUploads?(options?: { prefix?: string }): Promise<{
+    uploads: Array<{ key: string; uploadId: string; initiated?: Date }>;
+  }>;
+}
+
+/** Runner uploads in parts of this size; Workers Free caps a request at 100 MB. */
+export const UPLOAD_PART_SIZE_BYTES = 16 * 1024 * 1024;
+
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface AppDeps {
   config: AppConfig;
   repo: JobRepo;
+  r2?: R2BucketLike;
+  setWebhook?(
+    url: string,
+    secretToken: string,
+  ): Promise<{ ok: boolean; description?: string }>;
   sendMessage(chatId: string, text: string): Promise<unknown>;
 }
 
@@ -53,6 +105,40 @@ const JOB_STAGES = new Set<string>([
 
 function json(status: number, body: unknown): Response {
   return Response.json(body, { status });
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function findMultipart(
+  r2: R2BucketLike,
+  key: string,
+  uploadId: string,
+): Promise<R2MultipartUploadLike | null> {
+  if (uploadId !== "") {
+    try {
+      return await r2.resumeMultipartUpload(key, uploadId);
+    } catch {
+      return null;
+    }
+  }
+  if (r2.listMultipartUploads !== undefined) {
+    try {
+      const listed = await r2.listMultipartUploads({ prefix: key });
+      const found = listed.uploads.find((entry) => entry.key === key);
+      if (found !== undefined) {
+        return await r2.resumeMultipartUpload(key, found.uploadId);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 async function readJson(request: Request): Promise<unknown> {
@@ -108,6 +194,7 @@ function leaseTokenOf(body: unknown): string | null {
 
 export function createApp(deps: AppDeps): {
   fetch(request: Request, ctx: WaitUntilContext): Promise<Response>;
+  scheduled(ctx: WaitUntilContext): Promise<void>;
 } {
   const { config, repo } = deps;
 
@@ -139,14 +226,70 @@ export function createApp(deps: AppDeps): {
     notify(ctx, job.chatId, failedMessage(job));
   };
 
+  let derivedSecret: Promise<string> | null = null;
+  const effectiveWebhookSecret = async (): Promise<string | undefined> => {
+    if (config.webhookSecret !== undefined) {
+      return config.webhookSecret;
+    }
+    if (config.botToken === undefined || config.botToken === "") {
+      return undefined;
+    }
+    derivedSecret ??= deriveWebhookSecret(config.botToken);
+    return derivedSecret;
+  };
+
+  const handleSetup = async (request: Request): Promise<Response> => {
+    const origin = new URL(request.url).origin;
+    const command =
+      `WORKER_BASE_URL=${origin} bash <(curl -fsSL ` +
+      "https://raw.githubusercontent.com/tmih06/tele-post-bot/main/scripts/install-runner.sh)";
+    let statusLine: string;
+    const token = config.botToken;
+    if (token === undefined || token === "") {
+      statusLine =
+        "Webhook is not set yet: the TELEGRAM_BOT_TOKEN secret is missing on this Worker.";
+    } else {
+      const secret = await effectiveWebhookSecret();
+      try {
+        const result =
+          deps.setWebhook !== undefined
+            ? await deps.setWebhook(`${origin}/telegram`, secret ?? "")
+            : await setTelegramWebhook(token, `${origin}/telegram`, secret ?? "");
+        statusLine = result.ok
+          ? "Webhook is set. Telegram will now send video links to this Worker."
+          : "Webhook could not be set" +
+            (result.description ? `: ${result.description}` : "") +
+            ". Check the TELEGRAM_BOT_TOKEN secret, then reload this page.";
+      } catch {
+        statusLine =
+          "Webhook could not be set (network error talking to Telegram). Reload this page to retry.";
+      }
+    }
+    const html = [
+      "<!doctype html>",
+      '<html lang="en"><head><meta charset="utf-8"><title>tele-post-bot setup</title></head><body>',
+      "<h1>tele-post-bot is almost ready</h1>",
+      `<p>${escapeHtml(statusLine)}</p>`,
+      "<h2>One command for your runner server</h2>",
+      `<pre>${escapeHtml(command)}</pre>`,
+      "<p>Paste that command into a terminal on the computer that will download videos. " +
+        "It asks for your runner secret and TryPost API key.</p>",
+      "<p>Then send a video link to your Telegram bot.</p>",
+      "</body></html>",
+    ].join("\n");
+    return new Response(html, {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  };
+
   const handleTelegram = async (
     request: Request,
     ctx: WaitUntilContext,
   ): Promise<Response> => {
     const presented = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
+    const expectedSecret = await effectiveWebhookSecret();
     const secretOk =
-      config.webhookSecret !== undefined &&
-      (await secretsEqual(presented, config.webhookSecret));
+      expectedSecret !== undefined && (await secretsEqual(presented, expectedSecret));
     if (!secretOk) {
       return json(401, { ok: false, error: "bad webhook secret" });
     }
@@ -161,13 +304,24 @@ export function createApp(deps: AppDeps): {
     }
 
     const userId = message.from?.id;
+    const chatId = String(message.chat.id);
+    // /id and /start answer anyone with their own Telegram ID (needed to
+    // fill ALLOWED_TELEGRAM_USER_IDS at deploy time), before the allowlist.
+    const command = (message.text ?? message.caption ?? "")
+      .trim()
+      .split(/\s+/)[0]
+      ?.split("@")[0]
+      ?.toLowerCase();
+    if (userId !== undefined && (command === "/id" || command === "/start")) {
+      notify(ctx, chatId, `Your Telegram ID: ${userId}`);
+      return json(200, { ok: true });
+    }
+
     if (userId === undefined || !config.allowedUserIds.has(String(userId))) {
       // Deny everyone else silently; Telegram gets its 200 so it does not
       // redeliver, and strangers get no reply to spam.
       return json(200, { ok: true });
     }
-
-    const chatId = String(message.chat.id);
     const extracted = extractUrlsAndCaption(message);
     if (extracted.urls.length === 0) {
       notify(
@@ -346,6 +500,230 @@ export function createApp(deps: AppDeps): {
     return json(200, { ok: true, status: updated.status });
   };
 
+  // -- runner upload into R2 (through this Worker, R2 binding) -----------
+
+  const leasedJob = async (
+    jobId: string,
+    leaseToken: string,
+  ): Promise<JobRecord | null> => {
+    if (leaseToken === "") {
+      return null;
+    }
+    const job = await repo.getJob(jobId);
+    if (job === null || job.leaseToken !== leaseToken || job.status !== "processing") {
+      return null;
+    }
+    if (
+      job.leaseExpiresAt !== null &&
+      job.leaseExpiresAt <= Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+    return job;
+  };
+
+  const handleUploadInit = async (request: Request, jobId: string): Promise<Response> => {
+    const r2 = deps.r2;
+    if (r2 === undefined) {
+      return json(503, { ok: false, error: "r2_not_configured" });
+    }
+    const body = await readJson(request);
+    const job = await leasedJob(jobId, stringField(body, "leaseToken") ?? "");
+    if (job === null) {
+      return json(409, { ok: false, error: "lease_lost" });
+    }
+    const size = numberField(body, "size");
+    if (size === null || size <= 0 || size > MAX_UPLOAD_BYTES) {
+      return json(422, { ok: false, error: "invalid_size" });
+    }
+    let multipart = await findMultipart(
+      r2,
+      job.r2Key,
+      stringField(body, "uploadId") ?? "",
+    );
+    if (multipart === null) {
+      multipart = await r2.createMultipartUpload(job.r2Key, {
+        httpMetadata: { contentType: "video/mp4" },
+        customMetadata: { "job-id": jobId },
+      });
+    }
+    return json(200, { uploadId: multipart.uploadId, partSize: UPLOAD_PART_SIZE_BYTES });
+  };
+
+  const handleUploadPart = async (
+    request: Request,
+    jobId: string,
+    url: URL,
+  ): Promise<Response> => {
+    const r2 = deps.r2;
+    if (r2 === undefined) {
+      return json(503, { ok: false, error: "r2_not_configured" });
+    }
+    const job = await leasedJob(jobId, request.headers.get("x-lease-token") ?? "");
+    if (job === null) {
+      return json(409, { ok: false, error: "lease_lost" });
+    }
+    const partNumber = Number(url.searchParams.get("partNumber") ?? "");
+    if (!Number.isInteger(partNumber) || partNumber < 1) {
+      return json(422, { ok: false, error: "invalid_part_number" });
+    }
+    const uploadId = request.headers.get("x-upload-id") ?? "";
+    const multipart = await findMultipart(r2, job.r2Key, uploadId);
+    if (multipart === null) {
+      return json(409, { ok: false, error: "unknown_upload" });
+    }
+    const buffer = await request.arrayBuffer();
+    if (buffer.byteLength === 0) {
+      return json(422, { ok: false, error: "empty_part" });
+    }
+    if (buffer.byteLength > UPLOAD_PART_SIZE_BYTES) {
+      return json(413, { ok: false, error: "part_too_large" });
+    }
+    try {
+      const { etag } = await multipart.uploadPart(partNumber, buffer);
+      return json(200, { etag, partNumber });
+    } catch {
+      return json(502, { ok: false, error: "upload_part_failed" });
+    }
+  };
+
+  const handleUploadComplete = async (
+    request: Request,
+    jobId: string,
+  ): Promise<Response> => {
+    const r2 = deps.r2;
+    if (r2 === undefined) {
+      return json(503, { ok: false, error: "r2_not_configured" });
+    }
+    const body = await readJson(request);
+    const job = await leasedJob(jobId, stringField(body, "leaseToken") ?? "");
+    if (job === null) {
+      return json(409, { ok: false, error: "lease_lost" });
+    }
+    const rawParts = (body as Record<string, unknown> | null)?.parts;
+    if (!Array.isArray(rawParts) || rawParts.length === 0) {
+      return json(422, { ok: false, error: "invalid_parts" });
+    }
+    const parts: Array<{ partNumber: number; etag: string }> = [];
+    for (const entry of rawParts) {
+      if (typeof entry !== "object" || entry === null) {
+        return json(422, { ok: false, error: "invalid_parts" });
+      }
+      const record = entry as Record<string, unknown>;
+      const partNumber = record.partNumber;
+      const etag = record.etag;
+      if (
+        typeof partNumber !== "number" ||
+        !Number.isInteger(partNumber) ||
+        partNumber < 1 ||
+        typeof etag !== "string" ||
+        etag === ""
+      ) {
+        return json(422, { ok: false, error: "invalid_parts" });
+      }
+      parts.push({ partNumber, etag });
+    }
+    parts.sort((a, b) => a.partNumber - b.partNumber);
+    const multipart = await findMultipart(
+      r2,
+      job.r2Key,
+      stringField(body, "uploadId") ?? "",
+    );
+    if (multipart === null) {
+      return json(409, { ok: false, error: "unknown_upload" });
+    }
+    try {
+      const object = await multipart.complete(parts);
+      return json(200, { ok: true, size: object.size, key: job.r2Key });
+    } catch {
+      return json(502, { ok: false, error: "upload_complete_failed" });
+    }
+  };
+
+  const handleUploadStatus = async (
+    request: Request,
+    jobId: string,
+  ): Promise<Response> => {
+    const r2 = deps.r2;
+    if (r2 === undefined) {
+      return json(503, { ok: false, error: "r2_not_configured" });
+    }
+    const job = await leasedJob(jobId, request.headers.get("x-lease-token") ?? "");
+    if (job === null) {
+      return json(409, { ok: false, error: "lease_lost" });
+    }
+    const object = await r2.head(job.r2Key);
+    if (object === null) {
+      return json(200, { exists: false });
+    }
+    return json(200, {
+      exists: true,
+      size: object.size,
+      metadata: object.customMetadata ?? {},
+    });
+  };
+
+  const scheduled = async (ctx: WaitUntilContext): Promise<void> => {
+    for (const failed of await repo.sweepExpired()) {
+      notifyFailure(ctx, failed);
+    }
+    const r2 = deps.r2;
+    if (r2 === undefined) {
+      return;
+    }
+    const cutoff = Date.now() - RETENTION_MS;
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const listOptions: { prefix: string; limit: number; cursor?: string } = {
+        prefix: "jobs/",
+        limit: 1000,
+      };
+      if (cursor !== undefined) {
+        listOptions.cursor = cursor;
+      }
+      const listed = await r2.list(listOptions);
+      const expired = listed.objects
+        .filter(
+          (object) => object.uploaded !== undefined && object.uploaded.getTime() < cutoff,
+        )
+        .map((object) => object.key);
+      if (expired.length > 0) {
+        await r2.delete(expired);
+      }
+      if (!listed.truncated || listed.cursor === undefined) {
+        break;
+      }
+      cursor = listed.cursor;
+    }
+    if (r2.listMultipartUploads !== undefined) {
+      try {
+        const listed = await r2.listMultipartUploads({ prefix: "jobs/" });
+        for (const entry of listed.uploads) {
+          const stale =
+            entry.initiated !== undefined && entry.initiated.getTime() < cutoff;
+          let orphaned = false;
+          if (!stale) {
+            try {
+              orphaned = (await r2.head(entry.key)) !== null;
+            } catch {
+              orphaned = false;
+            }
+          }
+          if (stale || orphaned) {
+            try {
+              const multipart = await r2.resumeMultipartUpload(entry.key, entry.uploadId);
+              await multipart.abort();
+            } catch {
+              // Already gone or completed concurrently; nothing to do.
+            }
+          }
+        }
+      } catch {
+        // Listing multipart uploads is best-effort cleanup.
+      }
+    }
+  };
+
   return {
     async fetch(request, ctx) {
       const url = new URL(request.url);
@@ -357,17 +735,39 @@ export function createApp(deps: AppDeps): {
       if (request.method === "POST" && path === "/telegram") {
         return handleTelegram(request, ctx);
       }
+      if (request.method === "GET" && path === "/setup") {
+        return handleSetup(request);
+      }
 
       const runnerMatch = /^\/runner\/jobs\/([^/]+)\/(progress|complete|fail)$/.exec(
         path,
       );
+      const uploadMatch =
+        /^\/runner\/jobs\/([^/]+)\/upload(?:\/(init|part|complete|status))?$/.exec(path);
       const isClaim = request.method === "POST" && path === "/runner/claim";
-      if (isClaim || runnerMatch !== null) {
+      if (isClaim || runnerMatch !== null || uploadMatch !== null) {
         if (!(await runnerAuthorized(request))) {
           return json(401, { ok: false, error: "unauthorized" });
         }
         if (isClaim) {
           return handleClaim(request, ctx);
+        }
+        if (uploadMatch !== null) {
+          const jobId = decodeURIComponent(uploadMatch[1] ?? "");
+          const action = uploadMatch[2] ?? "";
+          if (request.method === "POST" && action === "init") {
+            return handleUploadInit(request, jobId);
+          }
+          if (request.method === "POST" && action === "part") {
+            return handleUploadPart(request, jobId, url);
+          }
+          if (request.method === "POST" && action === "complete") {
+            return handleUploadComplete(request, jobId);
+          }
+          if (request.method === "GET" && action === "status") {
+            return handleUploadStatus(request, jobId);
+          }
+          return json(404, { ok: false, error: "not_found" });
         }
         if (runnerMatch === null) {
           return json(404, { ok: false, error: "not_found" });
@@ -385,5 +785,6 @@ export function createApp(deps: AppDeps): {
 
       return json(404, { ok: false, error: "not_found" });
     },
+    scheduled,
   };
 }

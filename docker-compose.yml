@@ -2,7 +2,8 @@
 # or a home machine). Outbound only: no published ports.
 #
 # Usage:
-#   cp .env.example .env   # fill in secrets, never commit .env
+#   cp runner.env.example .env   # fill in secrets, never commit .env
+#   (or run scripts/install-runner.sh, which writes .env for you, mode 600)
 #   docker compose up -d --build
 #   docker compose logs -f runner
 services:

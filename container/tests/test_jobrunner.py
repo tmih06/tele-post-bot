@@ -62,14 +62,26 @@ class FakeUploader:
     def __init__(self):
         self.upload_calls = 0
         self.stored = {}
+        self.part_lengths = {}
 
-    def head(self, key):
-        return self.stored.get(key)
+    def head(self, job_id, lease_token):
+        return self.stored.get(job_id)
 
-    def upload(self, file_path, key, job_id, on_progress=None):
+    def init_upload(self, job_id, lease_token, size, upload_id=""):
+        return (upload_id or "upload-1", 1024 * 1024)
+
+    def upload_part(self, job_id, lease_token, upload_id, part_number, file_path, offset, length):
         self.upload_calls += 1
-        size = os.path.getsize(file_path)
-        self.stored[key] = {"size": size, "metadata": {"job-id": job_id}}
+        with open(file_path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read(length)
+        assert len(data) == length, (len(data), length)
+        self.part_lengths[(job_id, part_number)] = length
+        return f"etag-{part_number}"
+
+    def complete_upload(self, job_id, lease_token, upload_id, parts):
+        size = sum(self.part_lengths.get((job_id, p["partNumber"]), 0) for p in parts)
+        self.stored[job_id] = {"size": size, "metadata": {"job-id": job_id}}
         return size
 
 

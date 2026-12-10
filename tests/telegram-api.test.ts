@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { sendTelegramMessage } from "../src/telegram-api.ts";
+import {
+  deriveWebhookSecret,
+  sendTelegramMessage,
+  setTelegramWebhook,
+} from "../src/telegram-api.ts";
 
 describe("sendTelegramMessage", () => {
   test("posts chat_id and text to the Bot API", async () => {
@@ -155,5 +159,43 @@ describe("sendTelegramMessage", () => {
     );
     expect(result.ok).toBe(true);
     expect(calls).toBe(2);
+  });
+});
+
+describe("webhook secret derivation and setWebhook", () => {
+  test("derived secret is deterministic, token-shaped, and different per token", async () => {
+    const first = await deriveWebhookSecret("111:AAA");
+    const again = await deriveWebhookSecret("111:AAA");
+    const other = await deriveWebhookSecret("222:BBB");
+    expect(first).toBe(again);
+    expect(first).not.toBe(other);
+    expect(first).not.toContain("AAA");
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("setTelegramWebhook posts url, secret_token and allowed_updates", async () => {
+    let seenUrl = "";
+    let seenBody: Record<string, unknown> = {};
+    const fakeFetch: typeof fetch = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        seenUrl = String(input);
+        seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({ ok: true, result: true });
+      },
+      { preconnect: async () => {} },
+    );
+    const result = await setTelegramWebhook(
+      "TOKEN",
+      "https://worker.example/telegram",
+      "s3cret",
+      fakeFetch,
+    );
+    expect(result.ok).toBe(true);
+    expect(seenUrl).toBe("https://api.telegram.org/botTOKEN/setWebhook");
+    expect(seenBody).toEqual({
+      url: "https://worker.example/telegram",
+      secret_token: "s3cret",
+      allowed_updates: ["message"],
+    });
   });
 });

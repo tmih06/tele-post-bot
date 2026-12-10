@@ -31,6 +31,46 @@ function retryAfterSecOf(body: Record<string, unknown> | null): number | undefin
     : undefined;
 }
 
+/**
+ * Webhook secret derived from the bot token (used when
+ * TELEGRAM_WEBHOOK_SECRET is not set, e.g. a fresh deploy-button install).
+ * SHA-256 hex: knowing the derived secret does not reveal the token.
+ */
+export async function deriveWebhookSecret(botToken: string): Promise<string> {
+  const data = new TextEncoder().encode(`tele-post-bot-webhook-v1:${botToken}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function setTelegramWebhook(
+  token: string,
+  url: string,
+  secretToken: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<TelegramApiResult> {
+  const response = await fetchFn(`https://api.telegram.org/bot${token}/setWebhook`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      url,
+      secret_token: secretToken,
+      allowed_updates: ["message"],
+    }),
+  });
+  const body = (await response.json().catch(() => null)) as {
+    ok?: unknown;
+    description?: unknown;
+    error_code?: unknown;
+  } | null;
+  return {
+    ok: response.ok && body?.ok === true,
+    description: typeof body?.description === "string" ? body.description : undefined,
+    errorCode: typeof body?.error_code === "number" ? body.error_code : response.status,
+  };
+}
+
 export async function sendTelegramMessage(
   token: string,
   chatId: string,

@@ -197,36 +197,99 @@ class JobRunner:
 
     def _upload_step(self, job: dict, state, report, result: dict) -> None:
         job_id = str(job.get("id") or "")
-        r2_key = str(job.get("r2Key") or state.r2_key)
+        lease_token = str(job.get("leaseToken") or "")
+        size = int(result["sizeBytes"])
+        file_path = str(result["filePath"])
         report("upload", 0, "Uploading the video to storage…")
 
-        head = self.uploader.head(r2_key)
+        try:
+            head = self.uploader.head(job_id, lease_token)
+        except UploadError as exc:
+            if exc.lease_lost:
+                raise LeaseLost(f"Lease lost checking upload for job {job_id}") from exc
+            raise
         if (
             head is not None
-            and head["size"] == result["sizeBytes"]
+            and head["size"] == size
             and head["metadata"].get("job-id") == job_id
         ):
             state.uploaded = True
             state.stage = "uploaded"
+            state.upload_id = ""
+            state.uploaded_parts = {}
             self.state_store.save(state)
             report("upload", 100, "Already stored; reusing the stored copy.")
             return
 
-        self._upload_with_heartbeat(
-            report, str(result["filePath"]), r2_key, job_id
-        )
+        def _do_upload() -> None:
+            # One restart is allowed when the Worker says the multipart
+            # upload is unknown (aborted/expired): start fresh and redo
+            # the parts. Every other error propagates for the next attempt,
+            # which resumes from the persisted per-part etags.
+            for attempt in range(2):
+                upload_id, part_size = self.uploader.init_upload(
+                    job_id, lease_token, size, state.upload_id
+                )
+                if upload_id != state.upload_id or part_size != state.upload_part_size:
+                    state.uploaded_parts = {}
+                state.upload_id = upload_id
+                state.upload_part_size = part_size
+                self.state_store.save(state)
+                try:
+                    total_parts = (size + part_size - 1) // part_size
+                    for part_number in range(1, total_parts + 1):
+                        key = str(part_number)
+                        if key in state.uploaded_parts:
+                            continue
+                        offset = (part_number - 1) * part_size
+                        length = min(part_size, size - offset)
+                        etag = self.uploader.upload_part(
+                            job_id,
+                            lease_token,
+                            upload_id,
+                            part_number,
+                            file_path,
+                            offset,
+                            length,
+                        )
+                        state.uploaded_parts[key] = etag
+                        self.state_store.save(state)
+                        if size > 0:
+                            report("upload", min(100, (offset + length) * 100 // size))
+                    parts = [
+                        {"partNumber": n, "etag": state.uploaded_parts[str(n)]}
+                        for n in range(1, total_parts + 1)
+                    ]
+                    self.uploader.complete_upload(job_id, lease_token, upload_id, parts)
+                    return
+                except UploadError as exc:
+                    if exc.code != "unknown_upload" or attempt == 1:
+                        raise
+                    state.upload_id = ""
+                    state.uploaded_parts = {}
+                    state.upload_part_size = 0
+                    self.state_store.save(state)
+
+        try:
+            self._with_heartbeat(report, "upload", _do_upload)
+        except UploadError as exc:
+            if exc.lease_lost:
+                raise LeaseLost(f"Lease lost during upload for job {job_id}") from exc
+            raise
         state.uploaded = True
         state.stage = "uploaded"
+        state.upload_id = ""
+        state.uploaded_parts = {}
         self.state_store.save(state)
         report("upload", 100)
 
-    def _upload_with_heartbeat(self, report, file_path: str, r2_key: str, job_id: str) -> None:
-        """Upload while a heartbeat thread renews the lease.
+    def _with_heartbeat(self, report, stage: str, operation) -> None:
+        """Run operation while a heartbeat thread renews the lease.
 
-        boto3 transfer callbacks can be sparse on slow links (one per part),
-        so without this a long upload could outlive the lease window between
+        Part uploads can be sparse on slow links (one report per part), so
+        without this a long upload could outlive the lease window between
         progress reports. A lost lease in the heartbeat thread is surfaced
-        after the upload returns, before the next step starts.
+        after the operation returns, before the next step starts.
         """
         lost: dict = {}
         stop = threading.Event()
@@ -235,7 +298,7 @@ class JobRunner:
         def _beat() -> None:
             while not stop.wait(interval):
                 try:
-                    report("upload", None)
+                    report(stage, None)
                 except LeaseLost as exc:
                     lost["exc"] = exc
                     return
@@ -245,12 +308,7 @@ class JobRunner:
         thread = threading.Thread(target=_beat, daemon=True)
         thread.start()
         try:
-            self.uploader.upload(
-                file_path,
-                r2_key,
-                job_id,
-                on_progress=lambda percent: report("upload", percent),
-            )
+            operation()
         finally:
             stop.set()
             thread.join(timeout=2.0)
@@ -616,6 +674,8 @@ class JobRunner:
         state.file_path = ""
         state.file_size = 0
         state.file_sha256 = ""
+        state.upload_id = ""
+        state.uploaded_parts = {}
         # The job will never run again from this state; drop the record so
         # the startup sweep can reclaim anything left behind.
         delete = getattr(self.state_store, "delete", None)

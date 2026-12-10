@@ -1,7 +1,10 @@
 """Runner configuration from environment variables.
 
 Secrets arrive via the host `.env` file (docker compose `env_file`) and are
-never baked into the image. See README.md / .env.example for the full list.
+never baked into the image. See README.md / runner.env.example for the full
+list. The runner needs only WORKER_BASE_URL, RUNNER_SECRET, and
+TRYPOST_API_KEY: videos upload through the Worker, which holds the R2
+binding, so no storage credentials live on the runner host.
 """
 
 from __future__ import annotations
@@ -39,11 +42,11 @@ def _env_platform_overrides(prefix: str) -> dict:
 
 
 def _reject_placeholder(name: str, value: str) -> None:
-    """Startup guard: .env.example placeholders must never run as real config."""
+    """Startup guard: runner.env.example placeholders must never run as real config."""
     lowered = (value or "").lower()
     if "replace-me" in lowered or "your_" in lowered:
         raise ValueError(
-            f"{name} still has the example placeholder value from .env.example; "
+            f"{name} still has the example placeholder value from runner.env.example; "
             "set a real value in .env (then run: docker compose up -d)"
         )
 
@@ -83,10 +86,6 @@ class RunnerConfig:
     tiktok_privacy_level: str = ""
     discord_channel_id: str = ""
     pinterest_board_id: str = ""
-    r2_endpoint_url: str = ""
-    r2_bucket: str = ""
-    r2_access_key_id: str = ""
-    r2_secret_access_key: str = ""
     cookies_file: str = ""
     proxy_url: str = ""
     # Per-platform overrides, for example PROXY_URL_YOUTUBE or
@@ -113,9 +112,6 @@ class RunnerConfig:
         _reject_placeholder("WORKER_BASE_URL", worker_base_url)
         _reject_placeholder("RUNNER_SECRET", runner_secret)
         _reject_placeholder("TRYPOST_API_KEY", os.environ.get("TRYPOST_API_KEY", ""))
-        _reject_placeholder("R2_ENDPOINT_URL", os.environ.get("R2_ENDPOINT_URL", ""))
-        _reject_placeholder("R2_ACCESS_KEY_ID", os.environ.get("R2_ACCESS_KEY_ID", ""))
-        _reject_placeholder("R2_SECRET_ACCESS_KEY", os.environ.get("R2_SECRET_ACCESS_KEY", ""))
         import socket
 
         runner_id = os.environ.get("RUNNER_ID", "").strip() or socket.gethostname()
@@ -140,10 +136,6 @@ class RunnerConfig:
             tiktok_privacy_level=os.environ.get("TIKTOK_PRIVACY_LEVEL", "").strip(),
             discord_channel_id=os.environ.get("DISCORD_CHANNEL_ID", "").strip(),
             pinterest_board_id=os.environ.get("PINTEREST_BOARD_ID", "").strip(),
-            r2_endpoint_url=os.environ.get("R2_ENDPOINT_URL", "").strip().rstrip("/"),
-            r2_bucket=os.environ.get("R2_BUCKET", "").strip(),
-            r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
-            r2_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
             cookies_file=os.environ.get("COOKIES_FILE", "/run/secrets/cookies.txt").strip(),
             proxy_url=os.environ.get("PROXY_URL", "").strip(),
             proxy_by_platform=_env_platform_overrides("PROXY_URL_"),
@@ -164,8 +156,6 @@ class RunnerConfig:
         secrets = [
             self.runner_secret,
             self.trypost_api_key,
-            self.r2_secret_access_key,
-            self.r2_access_key_id,
             self.proxy_url,
             *self.proxy_by_platform.values(),
         ]
