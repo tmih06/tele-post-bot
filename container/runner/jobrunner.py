@@ -384,6 +384,13 @@ class JobRunner:
         expected_ids = [a for a in expected_ids if a]
         if not expected_ids:
             return [], 0, 0
+        # States saved before the anchors existed have no batch start time
+        # or recorded content. Without them an old post with the same
+        # account and media size could be mistaken for this batch, so the
+        # outcome is unprovable: callers fail with the check-TryPost
+        # message instead of marking the job done or reposting.
+        if not trypost.batch_started_at or not trypost.content:
+            return [], 0, len(expected_ids)
         posts: list[dict] = []
         reconcile = getattr(client, "reconcile_batch_posts", None)
         if callable(reconcile):

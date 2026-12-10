@@ -229,8 +229,12 @@ def _media_matches(media: dict, upload_url: str, upload_size: int, upload_filena
 
 
 def _content_matches(post_content, expected_content: str) -> bool:
-    if not expected_content or not isinstance(post_content, str) or post_content == "":
+    if not expected_content:
         return True
+    # An empty/missing post text can never prove a non-empty caption: old
+    # posts with the same account and media size must not match on that.
+    if not isinstance(post_content, str) or post_content == "":
+        return False
     # Destination text is the caption, truncated per account when publishing,
     # so either an exact match or a truncated prefix of it counts.
     return post_content == expected_content or expected_content.startswith(post_content)

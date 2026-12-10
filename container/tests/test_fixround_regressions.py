@@ -995,5 +995,125 @@ class TikwmPartialCleanupTests(unittest.TestCase):
             self.assertFalse(os.path.exists(dest))
 
 
+# -- round 2.1: missing reconciliation anchors are unprovable -----------------
+
+
+class ContentMatchesTests(unittest.TestCase):
+    def test_empty_post_content_does_not_match_nonempty_expected(self):
+        from runner.trypost_client import _content_matches
+
+        self.assertFalse(_content_matches("", "my caption"))
+        self.assertFalse(_content_matches(None, "my caption"))
+
+    def test_empty_expected_matches_anything(self):
+        from runner.trypost_client import _content_matches
+
+        self.assertTrue(_content_matches("", ""))
+        self.assertTrue(_content_matches("anything", ""))
+
+    def test_exact_and_truncated_prefix_still_match(self):
+        from runner.trypost_client import _content_matches
+
+        self.assertTrue(_content_matches("my caption", "my caption"))
+        self.assertTrue(_content_matches("my capt", "my caption"))
+        self.assertFalse(_content_matches("other text", "my caption"))
+
+
+class MissingAnchorReconcileTests(unittest.TestCase):
+    def _seed_old_style_started_state(self, config, job_id):
+        from runner.state import JobState, TryPostState
+
+        job_dir = os.path.join(config.work_dir, job_id)
+        os.makedirs(job_dir, exist_ok=True)
+        path = os.path.join(job_dir, "video.mp4")
+        data = b"fake-video-bytes"
+        with open(path, "wb") as handle:
+            handle.write(data)
+        store = StateStore(config.state_dir)
+        state = JobState(
+            job_id=job_id,
+            stage="uploaded",
+            file_path=path,
+            file_size=len(data),
+            file_sha256=hashlib.sha256(data).hexdigest(),
+            title="Sample Video",
+            duration_sec=12.0,
+            r2_key=f"jobs/{job_id}/video.mp4",
+            uploaded=True,
+            # Old-style state saved before anchors existed:
+            trypost=TryPostState(
+                phase="started",
+                upload_url="https://media.example/original.mp4",
+                upload_size=len(data),
+                upload_filename="video.mp4",
+                destination_account_ids=["acc-tiktok", "acc-x"],
+                content="",
+                batch_started_at=0.0,
+            ),
+        )
+        store.save(state)
+        return store
+
+    def test_missing_anchors_never_mark_done_from_old_posts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(
+                state_dir=os.path.join(tmp, "state"),
+                work_dir=os.path.join(tmp, "work"),
+                trypost_api_key="trypost-key",
+            )
+            os.makedirs(config.state_dir, exist_ok=True)
+            os.makedirs(config.work_dir, exist_ok=True)
+            store = self._seed_old_style_started_state(config, "job-old")
+            worker = _FakeWorker()
+            downloader = _FakeDownloader()
+            trypost = _FakeTryPost(reconcile_posts=_copied_posts())
+            runner = JobRunner(
+                config,
+                worker,
+                downloader,
+                _FakeUploader(),
+                store,
+                trypost_factory=lambda: trypost,
+            )
+
+            outcome = runner.run_job(_make_job("job-old", lease="lease-9"))
+
+            self.assertEqual(outcome, "failed")
+            self.assertEqual(trypost.upload_calls, 0)
+            self.assertEqual(trypost.batch_calls, 0)
+            self.assertEqual(worker.completed, [])
+            self.assertIn(
+                "check TryPost before resending", worker.failed[-1][1]
+            )
+
+
+# -- round 2.2: grandchild holding the pipe must not hang _terminate ----------
+
+
+class GrandchildPipeTests(unittest.TestCase):
+    def test_timeout_with_stdout_inheriting_grandchild_returns_promptly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = os.path.join(tmp, "pids")
+            code = (
+                "import subprocess,sys,time,os;"
+                "gc=subprocess.Popen([sys.executable,'-c','import time;time.sleep(6)']);"
+                "open(sys.argv[1],'w').write(str(os.getpid())+':'+str(gc.pid));"
+                "time.sleep(6)"
+            )
+            argv = [sys.executable, "-c", code, pidfile]
+            started = time.monotonic()
+            with self.assertRaises(DownloadError):
+                _run_capture(argv, make_config(), 1)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 4.0)
+            with open(pidfile) as handle:
+                parent_pid = int(handle.read().split(":")[0])
+            try:
+                self.assertTrue(_wait_pid_dead(parent_pid, timeout_sec=2.0))
+            finally:
+                # Reap the orphan grandchild if it is still around.
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()

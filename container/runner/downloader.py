@@ -161,11 +161,11 @@ def _terminate(process: subprocess.Popen) -> None:
             process.kill()
         except OSError:
             pass
-    try:
-        if process.stdout is not None:
-            process.stdout.close()
-    except Exception:
-        pass
+    # Deliberately do not close process.stdout here: the daemon reader
+    # thread owns the pipe, and closing it from this thread can block
+    # behind the reader when a grandchild inherited stdout and holds the
+    # pipe open. The reader ends when the pipe closes or the process
+    # (and this daemon) exits.
 
 
 def _run_capture(
