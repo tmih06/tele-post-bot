@@ -420,8 +420,49 @@ class SizeStepDownTests(unittest.TestCase):
             self.run_argvs.append(list(argv))
             sort_arg = argv[argv.index("--format-sort") + 1]
             cap = int(sort_arg.split("res:")[1].split(",")[0])
-            if run_outcomes[cap] == "ok":
-                dest_dir = os.path.dirname(argv[argv.index("-o") + 1])
+            dest_dir = os.path.dirname(argv[argv.index("-o") + 1])
+            outcome = run_outcomes[cap]
+            if outcome == "audio_abort":
+                # Real yt-dlp shape for bv*+ba when the video stream is over
+                # --max-filesize: HttpFD prints the abort line and returns
+                # False for that format, the audio format still downloads,
+                # merging is skipped, and yt-dlp exits 0 leaving only the
+                # audio file on disk.
+                lines = [
+                    "[download] File is larger than max-filesize "
+                    "(280000000 bytes > 104857600 bytes). Aborting.",
+                    "[download] Destination: video.f140.m4a",
+                    "[download] 100% of 10.00MiB",
+                ]
+                if on_output is not None:
+                    for line in lines:
+                        on_output(line)
+                with open(os.path.join(dest_dir, "video.f140.m4a"), "wb") as handle:
+                    handle.write(b"x" * 10)
+                return 0, deque(lines)
+            if outcome == "audio_abort_evict":
+                # Same, but the audio download prints enough progress lines
+                # afterwards to evict the abort line from the 50-line tail.
+                lines = [
+                    "[download] File is larger than max-filesize "
+                    "(280000000 bytes > 104857600 bytes). Aborting.",
+                ] + [f"[download] {pct}% of ~10MiB" for pct in range(1, 80)]
+                if on_output is not None:
+                    for line in lines:
+                        on_output(line)
+                with open(os.path.join(dest_dir, "video.f140.m4a"), "wb") as handle:
+                    handle.write(b"x" * 10)
+                return 0, deque(lines, maxlen=50)
+            if outcome == "nofile_abort":
+                lines = [
+                    "[download] File is larger than max-filesize "
+                    "(280000000 bytes > 104857600 bytes). Aborting."
+                ]
+                if on_output is not None:
+                    for line in lines:
+                        on_output(line)
+                return 0, deque(lines)
+            if outcome == "ok":
                 with open(os.path.join(dest_dir, "video.mp4"), "wb") as handle:
                     handle.write(b"x" * 10)
                 return 0, deque()
@@ -481,14 +522,127 @@ class SizeStepDownTests(unittest.TestCase):
         self.assertEqual(result.title, "Big Video")
         self.assertEqual(self.probed_caps, [1080, 720])
 
-    def test_still_too_big_at_480_fails_with_clear_message(self):
-        downloader = self.make_downloader({1080: "size", 720: "size", 480: "size"})
+    def test_still_too_big_at_lowest_cap_fails_with_clear_message(self):
+        downloader = self.make_downloader(
+            {1080: "size", 720: "size", 480: "size", 360: "size", 240: "size"}
+        )
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(DownloadError) as caught:
                 downloader.download("https://www.youtube.com/watch?v=abc", tmp)
         self.assertFalse(caught.exception.retryable)
-        self.assertIn("480p", caught.exception.message)
-        self.assertEqual(self.probed_caps, [1080, 720, 480])
+        self.assertIn("240p", caught.exception.message)
+        self.assertEqual(self.probed_caps, [1080, 720, 480, 360, 240])
+
+    def test_exit0_audio_only_after_size_abort_steps_down(self):
+        # yt-dlp exits 0 with only the audio file left; the abort must be
+        # treated as a size error before _finalize ever sees the audio.
+        downloader = self.make_downloader(
+            {1080: "audio_abort", 720: "ok", 480: "ok"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Big Video")
+        self.assertEqual(self.probed_caps, [1080, 720])
+        self.assertEqual(self.finalize_calls, 1)
+
+    def test_size_abort_evicted_from_tail_still_steps_down(self):
+        downloader = self.make_downloader(
+            {1080: "audio_abort_evict", 720: "ok", 480: "ok"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Big Video")
+        self.assertEqual(self.probed_caps, [1080, 720])
+
+    def test_exit0_no_file_after_size_abort_steps_down_to_clear_lowest_error(self):
+        downloader = self.make_downloader(
+            {
+                1080: "nofile_abort",
+                720: "nofile_abort",
+                480: "nofile_abort",
+                360: "nofile_abort",
+                240: "nofile_abort",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DownloadError) as caught:
+                downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertFalse(caught.exception.retryable)
+        self.assertIn("240p", caught.exception.message)
+        self.assertEqual(self.probed_caps, [1080, 720, 480, 360, 240])
+
+    def test_merged_over_cap_steps_down_with_real_finalize(self):
+        # Video and audio streams each under the cap but the merged file
+        # over it: the real _finalize size check must feed the step-down.
+        downloader = Downloader(make_config(max_file_bytes=1000))
+        self.probed_caps = []
+
+        def fake_probe(url, force_proxy=None, player_client=None, res_cap=1080):
+            self.probed_caps.append(res_cap)
+            return {"title": "Merged Big", "duration": 100}
+
+        downloader.probe_info = fake_probe
+        downloader._ffprobe = lambda p: {
+            "vcodec": "h264",
+            "acodec": "aac",
+            "width": 1280,
+            "height": 720,
+            "duration": "100",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        }
+
+        def fake_run(argv, config, timeout_sec, on_output=None):
+            sort_arg = argv[argv.index("--format-sort") + 1]
+            cap = int(sort_arg.split("res:")[1].split(",")[0])
+            dest_dir = os.path.dirname(argv[argv.index("-o") + 1])
+            size = 2000 if cap == 1080 else 100
+            with open(os.path.join(dest_dir, "video.mp4"), "wb") as handle:
+                handle.write(b"x" * size)
+            return 0, deque()
+
+        patcher = patch("runner.downloader._run_capture", fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.size_bytes, 100)
+        self.assertEqual(self.probed_caps, [1080, 720])
+
+    def test_genuine_audio_only_without_abort_line_fails_fast(self):
+        # No size-abort line: a true audio-only result is still a fast,
+        # non-retryable "not a readable video" with no step-down retries.
+        downloader = Downloader(make_config())
+        self.probed_caps = []
+
+        def fake_probe(url, force_proxy=None, player_client=None, res_cap=1080):
+            self.probed_caps.append(res_cap)
+            return {"title": "Audio Only", "duration": 100}
+
+        downloader.probe_info = fake_probe
+        downloader._ffprobe = lambda p: {
+            "vcodec": "",
+            "acodec": "aac",
+            "width": 0,
+            "height": 0,
+            "duration": "100",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        }
+
+        def fake_run(argv, config, timeout_sec, on_output=None):
+            dest_dir = os.path.dirname(argv[argv.index("-o") + 1])
+            with open(os.path.join(dest_dir, "video.f140.m4a"), "wb") as handle:
+                handle.write(b"x" * 10)
+            return 0, deque()
+
+        patcher = patch("runner.downloader._run_capture", fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DownloadError) as caught:
+                downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertIn("not a readable video", caught.exception.message)
+        self.assertFalse(caught.exception.retryable)
+        self.assertEqual(self.probed_caps, [1080])
 
 
 class FinalizeVerificationTests(unittest.TestCase):

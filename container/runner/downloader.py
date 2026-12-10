@@ -32,11 +32,11 @@ from .urlvalidate import validate_and_resolve
 # selector filtering on vcodec^=h264 missed them entirely and fell through
 # to /best (format 18, 360p). Highest quality means long videos can exceed
 # MAX_FILE_BYTES, so _attempt_yt_dlp steps the resolution cap down
-# (1080 -> 720 -> 480) on a size failure instead of failing the job. The
+# (1080 -> 720 -> ... -> 240) on a size failure instead of failing the job. The
 # same selector+sort applies to the probe, so probing prices the format
 # that would actually download.
 FORMAT_SELECTOR = "bv*+ba/b"
-_RES_CAPS = (1080, 720, 480)
+_RES_CAPS = (1080, 720, 480, 360, 240)
 
 
 def _format_sort(res_cap: int) -> str:
@@ -598,7 +598,7 @@ class Downloader:
                         "download",
                         f"Video is larger than the maximum allowed size "
                         f"({config.max_file_bytes // (1024 * 1024)} MiB) even at "
-                        "480p; try a shorter clip.",
+                        f"{_RES_CAPS[-1]}p; try a shorter clip.",
                         retryable=False,
                     ) from exc
                 _clear_partial_downloads(dest_dir)
@@ -658,7 +658,18 @@ class Downloader:
             argv += ["--proxy", proxy]
         argv.append(url)
 
+        saw_size_abort = False
+
         def _on_output(line: str) -> None:
+            nonlocal saw_size_abort
+            # yt-dlp's HTTP downloader prints "File is larger than
+            # max-filesize ... Aborting." and returns False for that one
+            # format only: the other requested format still downloads,
+            # merging is skipped, and yt-dlp exits 0. Progress lines from
+            # the surviving format can evict that line from the tail, so
+            # the abort is also flagged here while streaming.
+            if _is_size_error(line):
+                saw_size_abort = True
             if on_progress is None:
                 return
             match = _PERCENT_RE.search(line)
@@ -669,8 +680,15 @@ class Downloader:
                     pass
 
         returncode, tail = _run_capture(argv, config, config.download_timeout_sec, _on_output)
+        output_text = config.redact(_tail_text(tail))
+        if saw_size_abort or _is_size_error(output_text):
+            raise DownloadError(
+                "download",
+                "File is larger than max-filesize; that stream was skipped.",
+                retryable=False,
+            )
         if returncode != 0:
-            text = config.redact(_tail_text(tail))
+            text = output_text
             last = text.splitlines()[-1] if text else "unknown error"
             raise DownloadError(
                 "download",
