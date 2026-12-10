@@ -1,0 +1,50 @@
+# tele-post-bot runner. Runs anywhere Docker runs (Oracle VPS arm64/amd64
+# or a home machine). Outbound only: no published ports.
+#
+# Usage:
+#   cp .env.example .env   # fill in secrets, never commit .env
+#   docker compose up -d --build
+#   docker compose logs -f runner
+services:
+  runner:
+    build:
+      context: ./container
+      dockerfile: Dockerfile
+    image: tele-post-bot-runner:latest
+    container_name: tele-post-bot-runner
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Defaults; anything set in .env wins for the values listed there.
+      STATE_DIR: /state
+      WORK_DIR: /work
+      TRYPOST_BASE_URL: ${TRYPOST_BASE_URL:-https://app.trypost.it/api}
+      POST_MODE: ${POST_MODE:-draft}
+      WARP_ENABLED: ${WARP_ENABLED:-1}
+    volumes:
+      - runner-state:/state
+      - runner-work:/work
+      # WARP registration persists here so the runner registers once.
+      - warp-state:/var/lib/cloudflare-warp
+      # Optional Netscape cookies file for sites that need a login.
+      # Uncomment, create ./secrets/cookies.txt on the host, keep it 0600.
+      # - ./secrets/cookies.txt:/run/secrets/cookies.txt:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys; sys.exit(0 if os.path.exists('/tmp/runner-alive') else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  runner-state:
+  runner-work:
+  warp-state:

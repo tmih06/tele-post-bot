@@ -1,0 +1,10 @@
+# Local Worker secrets for `bun run dev` / wrangler dev only.
+# Copy to .dev.vars (gitignored) and fill in. Production secrets are set with
+# `bun x wrangler secret put <NAME>` - never commit real values.
+
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+RUNNER_SECRET=
+# Comma-separated Telegram user IDs allowed to use the bot (mandatory).
+# Empty denies everyone.
+ALLOWED_TELEGRAM_USER_IDS=

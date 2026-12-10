@@ -1,0 +1,34 @@
+{
+  "name": "tele-post-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "check": "vp check && tsc --noEmit",
+    "fmt": "vp fmt",
+    "test": "bun test tests",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply tele-post-bot --local",
+    "db:migrate:remote": "wrangler d1 migrations apply tele-post-bot --remote",
+    "r2:lifecycle": "bun scripts/r2-lifecycle.mjs",
+    "docker:build": "docker build -f container/Dockerfile -t tele-post-bot-runner:latest container",
+    "docker:test": "docker build -f container/Dockerfile -t tele-post-bot-runner:latest container && docker run --rm --entrypoint python tele-post-bot-runner:latest -m unittest discover -s /app/tests -v",
+    "compose:config": "docker compose config"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "@types/bun": "1.4.5",
+    "typescript": "~7.0.2",
+    "vite-plus": "^1.10.0",
+    "wrangler": "^4.172.1"
+  },
+  "engines": {
+    "bun": ">=1.4.5",
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
