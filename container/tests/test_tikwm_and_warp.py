@@ -31,7 +31,9 @@ class TikwmClientTests(unittest.TestCase):
                 },
             }
 
-        client = TikwmClient(fetch_json=fetch_json, sleep=lambda s: None)
+        client = TikwmClient(
+            fetch_json=fetch_json, sleep=lambda s: None, url_validator=lambda url: (True, "")
+        )
         video = client.fetch_video("https://www.tiktok.com/@x/video/123")
         self.assertEqual(video.play_url, "https://www.tikwm.com/video-files/hd.mp4")
         self.assertEqual(video.title, "A clip")
@@ -41,6 +43,7 @@ class TikwmClientTests(unittest.TestCase):
         client = TikwmClient(
             fetch_json=lambda url: {"code": 0, "data": {"play": "https://cdn.example/sd.mp4"}},
             sleep=lambda s: None,
+            url_validator=lambda url: (True, ""),
         )
         video = client.fetch_video("https://www.tiktok.com/@x/video/123")
         self.assertEqual(video.play_url, "https://cdn.example/sd.mp4")
@@ -70,6 +73,7 @@ class TikwmClientTests(unittest.TestCase):
             fetch_json=lambda url: {"code": 0, "data": {"play": "https://cdn.example/v.mp4"}},
             sleep=fake_sleep,
             clock=fake_clock,
+            url_validator=lambda url: (True, ""),
         )
         client.fetch_video("https://www.tiktok.com/@x/video/1")
         client.fetch_video("https://www.tiktok.com/@x/video/2")

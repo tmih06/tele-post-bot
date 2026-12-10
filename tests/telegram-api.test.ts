@@ -18,13 +18,142 @@ describe("sendTelegramMessage", () => {
   });
 
   test("reports failure descriptions", async () => {
+    let calls = 0;
     const fakeFetch: typeof fetch = Object.assign(
-      async () =>
-        Response.json({ ok: false, description: "chat not found" }, { status: 400 }),
+      async () => {
+        calls += 1;
+        return Response.json(
+          { ok: false, description: "chat not found" },
+          { status: 400 },
+        );
+      },
       { preconnect: async () => {} },
     );
-    const result = await sendTelegramMessage("TOKEN", "555", "hello", fakeFetch);
+    const result = await sendTelegramMessage(
+      "TOKEN",
+      "555",
+      "hello",
+      fakeFetch,
+      async () => {},
+    );
     expect(result.ok).toBe(false);
     expect(result.description).toBe("chat not found");
+    expect(calls).toBe(1);
+  });
+
+  test("retries 429 honouring parameters.retry_after, then succeeds", async () => {
+    const sleeps: Array<number> = [];
+    let calls = 0;
+    const fakeFetch: typeof fetch = Object.assign(
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json(
+            {
+              ok: false,
+              error_code: 429,
+              description: "Too Many Requests: retry after 2",
+              parameters: { retry_after: 2 },
+            },
+            { status: 429 },
+          );
+        }
+        return Response.json({ ok: true, result: {} });
+      },
+      { preconnect: async () => {} },
+    );
+
+    const result = await sendTelegramMessage(
+      "TOKEN",
+      "555",
+      "hello",
+      fakeFetch,
+      async (ms) => {
+        sleeps.push(ms);
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(calls).toBe(2);
+    expect(sleeps).toEqual([2000]);
+  });
+
+  test("retries 5xx with backoff, then succeeds", async () => {
+    const sleeps: Array<number> = [];
+    let calls = 0;
+    const fakeFetch: typeof fetch = Object.assign(
+      async () => {
+        calls += 1;
+        if (calls < 3) {
+          return Response.json(
+            { ok: false, error_code: 502, description: "Bad Gateway" },
+            { status: 502 },
+          );
+        }
+        return Response.json({ ok: true, result: {} });
+      },
+      { preconnect: async () => {} },
+    );
+
+    const result = await sendTelegramMessage(
+      "TOKEN",
+      "555",
+      "hello",
+      fakeFetch,
+      async (ms) => {
+        sleeps.push(ms);
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([500, 1000]);
+  });
+
+  test("gives up after a few retries on persistent 5xx", async () => {
+    let calls = 0;
+    const fakeFetch: typeof fetch = Object.assign(
+      async () => {
+        calls += 1;
+        return Response.json(
+          { ok: false, error_code: 500, description: "Internal Server Error" },
+          { status: 500 },
+        );
+      },
+      { preconnect: async () => {} },
+    );
+
+    const result = await sendTelegramMessage(
+      "TOKEN",
+      "555",
+      "hello",
+      fakeFetch,
+      async () => {},
+    );
+    expect(result.ok).toBe(false);
+    expect(result.description).toBe("Internal Server Error");
+    expect(calls).toBe(4);
+  });
+
+  test("retries a network throw, then succeeds", async () => {
+    let calls = 0;
+    const fakeFetch: typeof fetch = Object.assign(
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("socket reset");
+        }
+        return Response.json({ ok: true, result: {} });
+      },
+      { preconnect: async () => {} },
+    );
+
+    const result = await sendTelegramMessage(
+      "TOKEN",
+      "555",
+      "hello",
+      fakeFetch,
+      async () => {},
+    );
+    expect(result.ok).toBe(true);
+    expect(calls).toBe(2);
   });
 });

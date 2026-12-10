@@ -86,8 +86,14 @@ class WorkerClient:
         stage: str,
         error: str,
         retryable: bool,
-    ) -> bool:
-        status, _ = self._request(
+    ) -> str | bool:
+        """Job status after failing ("pending"/"failed"), or True legacy.
+
+        The runner needs the Worker's verdict, not just its own retryable
+        flag: a retryable error on the final attempt is terminal there,
+        and the local job files must be cleaned up in that case.
+        """
+        status, body = self._request(
             "POST",
             f"/runner/jobs/{job_id}/fail",
             {
@@ -97,4 +103,6 @@ class WorkerClient:
                 "retryable": retryable,
             },
         )
+        if status == 200 and isinstance(body.get("status"), str):
+            return body["status"]
         return status == 200

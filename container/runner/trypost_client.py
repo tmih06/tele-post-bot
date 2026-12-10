@@ -13,13 +13,19 @@ Upload flow that matters for multi-destination posting:
   it outside a batch, so sequential single posts must reuse the created
   post's `media[].id` instead; the batch call is what makes one token
   safe to share, and this runner always posts through the batch endpoint.
-- Reconciliation after an ambiguous failure matches posts by the upload
-  response `url`, because a lost batch response would otherwise risk a
-  duplicate batch on retry.
+- The batch call is never blind-retried on network errors or 5xx: the
+  server may have committed the posts and only the response was lost, and
+  the single-use upload token would be spent. Only 429/409 (rejected
+  before commit) are retried. After an ambiguous failure the runner
+  reconciles per destination account by media size + original_filename,
+  content, and created-after (TryPost copies media per destination, so
+  the upload URL matches at most one created post), and if that cannot
+  prove the outcome it fails instead of reposting.
 """
 
 from __future__ import annotations
 
+import calendar
 import http.client
 import json
 import time
@@ -81,6 +87,12 @@ class TryPostError(Exception):
     @property
     def retryable(self) -> bool:
         return self.status in (409, 429, 500, 502, 503, 504) or self.status is None
+
+    @property
+    def may_have_committed(self) -> bool:
+        """Network/5xx on a write: the server may have committed and only
+        the response was lost. Such errors are never blind-retried."""
+        return self.status is None or self.status >= 500
 
 
 def truncate_codepoints(text: str, limit: int) -> str:
@@ -168,6 +180,62 @@ def resolve_caption(user_caption: str | None, video_title: str) -> str:
     return caption if caption else video_title.strip()
 
 
+def post_account_id(post: dict) -> str:
+    """Social account id of a listed post, across API shape variants."""
+    account = post.get("social_account")
+    if isinstance(account, dict) and account.get("id"):
+        return str(account["id"])
+    for key in ("social_account_id", "account_id"):
+        if post.get(key):
+            return str(post[key])
+    destination = post.get("destination")
+    if isinstance(destination, dict) and destination.get("social_account_id"):
+        return str(destination["social_account_id"])
+    return ""
+
+
+def _parse_created_at(value) -> float | None:
+    """Epoch seconds for TryPost timestamps ('Y-m-d H:i:s' UTC or ISO)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = time.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        try:
+            parsed = time.strptime(text[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+    return float(calendar.timegm(parsed))
+
+
+def _media_matches(media: dict, upload_url: str, upload_size: int, upload_filename: str) -> bool:
+    if upload_url and media.get("url") == upload_url:
+        return True
+    if upload_size <= 0:
+        return False
+    try:
+        size_matches = int(media.get("size")) == upload_size
+    except (TypeError, ValueError):
+        return False
+    if not size_matches:
+        return False
+    filename = media.get("original_filename")
+    if upload_filename and filename and str(filename) != upload_filename:
+        return False
+    return True
+
+
+def _content_matches(post_content, expected_content: str) -> bool:
+    if not expected_content or not isinstance(post_content, str) or post_content == "":
+        return True
+    # Destination text is the caption, truncated per account when publishing,
+    # so either an exact match or a truncated prefix of it counts.
+    return post_content == expected_content or expected_content.startswith(post_content)
+
+
 class TryPostClient:
     def __init__(
         self,
@@ -248,6 +316,27 @@ class TryPostClient:
                     wait = min(60.0, float(2 ** attempt))
                 self.sleep(max(0.0, min(wait, 300.0)))
 
+    def _request_precommit_retry(self, method: str, path: str, body: dict | None = None) -> dict:
+        """Request that may only be retried on 429/409.
+
+        Those statuses mean the request was rejected before anything was
+        committed, so reusing the payload (and its single-use upload
+        token) is safe. Network errors and 5xx are ambiguous and are
+        raised immediately for reconciliation by the caller.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._request_json(method, path, body)
+            except TryPostError as exc:
+                if exc.status not in (409, 429) or attempt >= self.max_attempts:
+                    raise
+                wait = exc.retry_after_sec
+                if wait is None:
+                    wait = min(60.0, float(2**attempt))
+                self.sleep(max(0.0, min(wait, 300.0)))
+
     # -- endpoints ----------------------------------------------------------
 
     def list_social_accounts(self) -> list[dict]:
@@ -274,35 +363,103 @@ class TryPostClient:
             )
         )
 
-    def list_posts(self, status: str, page: int = 1) -> dict:
-        return self._with_retry(
-            lambda: self._request_json("GET", f"/posts?status={status}&page={page}")
-        )
+    def list_posts(self, status: str | None = None, page: int = 1) -> dict:
+        # No status by default: `publishing` is not an accepted filter value
+        # (the API rejects it with 422), so callers that need a status subset
+        # filter locally instead of crashing on a POST_MODE=now retry.
+        query = f"page={page}"
+        if status:
+            query = f"status={urllib.parse.quote(status)}&{query}"
+        return self._with_retry(lambda: self._request_json("GET", f"/posts?{query}"))
+
+    def _iter_listed_posts(self, max_pages: int = 5):
+        page = 1
+        while page <= max_pages:
+            parsed = self.list_posts(None, page)
+            posts = [p for p in (parsed.get("data") or []) if isinstance(p, dict)]
+            yield posts
+            meta = parsed.get("meta") or {}
+            current = meta.get("current_page")
+            last = meta.get("last_page")
+            if not isinstance(current, int) or not isinstance(last, int) or current >= last:
+                break
+            page += 1
 
     def find_posts_by_media_url(self, media_url: str, expected_count: int) -> list[dict]:
-        """Reconcile an ambiguous batch outcome by the uploaded media URL."""
+        """Legacy reconciliation by the uploaded media URL.
+
+        Kept for compatibility; batch posts copy media per destination, so
+        this matches at most the first destination. Prefer
+        reconcile_batch_posts, which matches per destination account.
+        """
         if not media_url or expected_count <= 0:
             return []
         found: list[dict] = []
-        for status in ("draft", "scheduled", "publishing"):
-            page = 1
-            while page <= 5:
-                parsed = self.list_posts(status, page)
-                for post in parsed.get("data") or []:
-                    if not isinstance(post, dict):
-                        continue
-                    for media in post.get("media") or []:
-                        if isinstance(media, dict) and media.get("url") == media_url:
-                            found.append(post)
-                meta = parsed.get("meta") or {}
-                current = meta.get("current_page")
-                last = meta.get("last_page")
-                if not isinstance(current, int) or not isinstance(last, int) or current >= last:
-                    break
-                page += 1
+        seen_ids: set[str] = set()
+        for posts in self._iter_listed_posts():
+            for post in posts:
+                post_id = str(post.get("id") or "")
+                if post_id and post_id in seen_ids:
+                    continue
+                for media in post.get("media") or []:
+                    if isinstance(media, dict) and media.get("url") == media_url:
+                        found.append(post)
+                        if post_id:
+                            seen_ids.add(post_id)
+                        break
             if len(found) >= expected_count:
                 break
         return found
+
+    def reconcile_batch_posts(
+        self,
+        expected_account_ids: list[str],
+        upload_url: str = "",
+        upload_size: int = 0,
+        upload_filename: str = "",
+        content: str = "",
+        created_after: float | None = None,
+        statuses: tuple[str, ...] | None = None,
+        max_pages: int = 5,
+    ) -> list[dict]:
+        """Find the posts a lost batch response may have created.
+
+        One post per expected destination account, matched locally (the
+        list endpoint is called without a status filter) by account, media
+        size + original_filename (or the exact upload URL), content, and
+        created-after. Returns matches in expected-account order; a short
+        list means the outcome could not be fully proven.
+        """
+        expected = [str(a) for a in expected_account_ids if str(a)]
+        if not expected:
+            return []
+        # Small slack for clock skew between runner and TryPost.
+        earliest = (created_after - 120.0) if created_after else None
+        by_account: dict[str, dict] = {}
+        for posts in self._iter_listed_posts(max_pages=max_pages):
+            for post in posts:
+                account_id = post_account_id(post)
+                if account_id not in expected or account_id in by_account:
+                    continue
+                status = str(post.get("status") or "")
+                if statuses and status and status not in statuses:
+                    continue
+                if earliest is not None:
+                    created = _parse_created_at(post.get("created_at"))
+                    if created is not None and created < earliest:
+                        continue
+                if not _content_matches(post.get("content"), content):
+                    continue
+                media_items = [m for m in (post.get("media") or []) if isinstance(m, dict)]
+                if not any(
+                    _media_matches(m, upload_url, upload_size, upload_filename)
+                    for m in media_items
+                ):
+                    continue
+                by_account[account_id] = post
+            if len(by_account) >= len(expected):
+                break
+        return [by_account[a] for a in expected if a in by_account]
 
     def upload_media(self, file_path: str, filename: str = "video.mp4") -> dict:
         def _operation() -> dict:
@@ -370,12 +527,16 @@ class TryPostClient:
         return parsed
 
     def create_posts_batch(self, payload: dict) -> list[dict]:
-        parsed = self._with_retry(
-            lambda: self._request_json("POST", "/posts/batch", payload)
-        )
+        # Never blind-retry: a network/5xx failure may mean the batch
+        # committed and the response was lost (the upload token is spent).
+        # Only pre-commit 429/409 are retried inside _request_precommit_retry.
+        parsed = self._request_precommit_retry("POST", "/posts/batch", payload)
         posts = parsed.get("posts") or []
         return [post for post in posts if isinstance(post, dict)]
 
     def create_post_single(self, payload: dict) -> dict:
-        """Create one post; used by tests and kept for the id-reuse path."""
-        return self._with_retry(lambda: self._request_json("POST", "/posts", payload))
+        """Create one post; used by tests and kept for the id-reuse path.
+
+        Same no-blind-retry rule as the batch call.
+        """
+        return self._request_precommit_retry("POST", "/posts", payload)

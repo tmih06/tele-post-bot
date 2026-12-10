@@ -37,8 +37,7 @@ function isPrivateIpv6(host: string): boolean {
   const lower = host.toLowerCase();
   // Loopback, unspecified, unique-local fc00::/7, link-local fe80::/10,
   // multicast ff00::/8, documentation 2001:db8::/32, and IPv4-mapped forms
-  // are all rejected; a mapped private v4 address is caught after the colon
-  // split below only for the common dotted spelling.
+  // whose embedded IPv4 is private (dotted or hex spelling) are rejected.
   if (
     lower === "::1" ||
     lower === "::" ||
@@ -54,7 +53,19 @@ function isPrivateIpv6(host: string): boolean {
     return true;
   }
   const mapped = lower.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  return mapped !== null && isPrivateIpv4(mapped[1] ?? "");
+  if (mapped !== null) {
+    return isPrivateIpv4(mapped[1] ?? "");
+  }
+  // Hex IPv4-mapped form (::ffff:7f00:1 == 127.0.0.1). URL parsers
+  // normalize every mapped spelling to this form, so the dotted spelling
+  // above rarely survives to reach this check.
+  const hexMapped = lower.match(/(?:^|:)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped !== null) {
+    const hi = Number.parseInt(hexMapped[1] ?? "0", 16);
+    const lo = Number.parseInt(hexMapped[2] ?? "0", 16);
+    return isPrivateIpv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+  return false;
 }
 
 export function isPrivateOrLocalHost(hostname: string): boolean {
@@ -70,6 +81,12 @@ export function isPrivateOrLocalHost(hostname: string): boolean {
     host.endsWith(".corp")
   ) {
     return true;
+  }
+  if (host.split(":").length - 1 >= 2) {
+    // IPv6 literal (url.hostname keeps the brackets, stripped above):
+    // judge the address itself, including hex IPv4-mapped forms. Public
+    // IPv6 literals are allowed; the runner DNS check still applies.
+    return isPrivateIpv6(host);
   }
   if (!host.includes(".")) {
     // Bare hostnames (intranet names) are never public video sites.

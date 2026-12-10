@@ -1,3 +1,4 @@
+import hashlib
 import os
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ class FakeWorker:
 
     def fail(self, job_id, lease_token, stage, error, retryable):
         self.failed.append((stage, error, retryable))
-        return True
+        return "pending" if retryable else "failed"
 
 
 class FakeDownloader:
@@ -43,16 +44,17 @@ class FakeDownloader:
         self.calls += 1
         os.makedirs(dest_dir, exist_ok=True)
         path = os.path.join(dest_dir, "video.mp4")
+        data = b"fake-video-bytes"
         with open(path, "wb") as handle:
-            handle.write(b"fake-video-bytes")
+            handle.write(data)
         return DownloadResult(
             file_path=path,
             title="Sample Video",
             duration_sec=12.0,
             width=1080,
             height=1920,
-            size_bytes=os.path.getsize(path),
-            sha256="abc123",
+            size_bytes=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
         )
 
 
@@ -97,6 +99,8 @@ class FakeTryPost:
             "url": "https://media.example/video.mp4",
             "type": "video",
             "mime_type": "video/mp4",
+            "size": os.path.getsize(file_path),
+            "original_filename": "video.mp4",
         }
 
     def create_posts_batch(self, payload):
@@ -107,6 +111,9 @@ class FakeTryPost:
         return [{"id": "post-1"}, {"id": "post-2"}]
 
     def find_posts_by_media_url(self, media_url, expected_count):
+        return list(self.found_posts)
+
+    def reconcile_batch_posts(self, **kwargs):
         return list(self.found_posts)
 
 

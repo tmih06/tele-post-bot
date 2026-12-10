@@ -48,6 +48,7 @@ class FakeRepo implements JobRepo {
       durationSec: null,
       trypostPostIds: null,
       trypostMode: null,
+      postNote: null,
       error: null,
       errorStage: null,
       createdAt: 1000 + this.counter,
@@ -106,6 +107,7 @@ class FakeRepo implements JobRepo {
     job.videoTitle = input.videoTitle ?? job.videoTitle;
     job.trypostPostIds = input.trypostPostIds ?? null;
     job.trypostMode = input.trypostMode ?? null;
+    job.postNote = input.postNote ?? job.postNote ?? null;
     job.leaseToken = null;
     return { ...job };
   }
@@ -367,6 +369,71 @@ describe("runner API", () => {
     expect(done.status).toBe(200);
     expect(sent[0]?.text).toContain("Saved as a draft in TryPost (2 posts)");
     expect(sent[0]?.text).toContain("Funny clip");
+  });
+
+  test("complete with a postNote appends the skipped-destination note", async () => {
+    const { app, sent, ctx, flush } = makeApp();
+    await app.fetch(webhookRequest(VIDEO_UPDATE), ctx);
+    await app.fetch(runnerRequest("/runner/claim", { runnerId: "r1" }), ctx);
+    await flush();
+    sent.length = 0;
+
+    const done = await app.fetch(
+      runnerRequest("/runner/jobs/job-1/complete", {
+        leaseToken: "lease-1",
+        r2Key: "jobs/job-1/video.mp4",
+        videoTitle: "Funny clip",
+        trypostPostIds: ["p1"],
+        trypostMode: "queue",
+        postNote: "Discord destination skipped: DISCORD_CHANNEL_ID is not set.",
+      }),
+      ctx,
+    );
+    await flush();
+    expect(done.status).toBe(200);
+    expect(sent[0]?.text).toContain("Queued in TryPost (1 post)");
+    expect(sent[0]?.text).toContain("Discord destination skipped");
+  });
+
+  test("a failed telegram reply (ok:false) is logged without failing the request", async () => {
+    const repo = new FakeRepo();
+    const logged: Array<string> = [];
+    const originalError = console.error;
+    console.error = (...args: Array<unknown>) => {
+      logged.push(args.map(String).join(" "));
+    };
+    try {
+      const app = createApp({
+        config: {
+          webhookSecret: "whsec",
+          runnerSecret: "runner-secret",
+          allowedUserIds: new Set(["42"]),
+          leaseSeconds: 1800,
+          maxAttempts: 3,
+        },
+        repo,
+        sendMessage: async () => ({ ok: false, description: "chat not found" }),
+      });
+      const pending: Array<Promise<unknown>> = [];
+      const notifyCtx = {
+        waitUntil(promise: Promise<unknown>) {
+          pending.push(promise);
+        },
+      };
+      const response = await app.fetch(
+        webhookRequest({
+          update_id: 9100,
+          message: { message_id: 9, chat: { id: 555 }, from: { id: 42 }, text: "hello" },
+        }),
+        notifyCtx,
+      );
+      await Promise.all(pending.splice(0));
+      expect(response.status).toBe(200);
+    } finally {
+      console.error = originalError;
+    }
+    expect(logged.join("\n")).toContain("telegram reply failed");
+    expect(logged.join("\n")).toContain("chat not found");
   });
 
   test("retryable failure requeues silently; terminal failure messages the user", async () => {

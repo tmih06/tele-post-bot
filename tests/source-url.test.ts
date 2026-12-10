@@ -25,6 +25,23 @@ describe("validateSourceUrl", () => {
     }
   });
 
+  test("rejects hex IPv4-mapped IPv6 private addresses", () => {
+    for (const url of [
+      "http://[::ffff:7f00:1]/clip",
+      "http://[::ffff:7f00:0001]/clip",
+      "http://[::ffff:a9fe:a9fe]/clip",
+      "http://[::ffff:c0a8:101]/clip",
+      "http://[::ffff:0a00:0001]/clip",
+    ]) {
+      expect(`bad:${url}:${validateSourceUrl(url).ok}`).toBe(`bad:${url}:false`);
+    }
+  });
+
+  test("accepts public IPv6 literals including public mapped forms", () => {
+    expect(validateSourceUrl("http://[2606:4700:4700::1111]/clip").ok).toBe(true);
+    expect(validateSourceUrl("http://[::ffff:808:808]/clip").ok).toBe(true);
+  });
+
   test("rejects credentials, non-http schemes, and garbage", () => {
     expect(validateSourceUrl("https://user:pass@example.com/v").ok).toBe(false);
     expect(validateSourceUrl("ftp://example.com/v.mp4").ok).toBe(false);

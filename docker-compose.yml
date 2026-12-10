@@ -23,6 +23,9 @@ services:
       TRYPOST_BASE_URL: ${TRYPOST_BASE_URL:-https://app.trypost.it/api}
       POST_MODE: ${POST_MODE:-draft}
       WARP_ENABLED: ${WARP_ENABLED:-1}
+      # Single knob for the WARP loopback port: the entrypoint passes it to
+      # warp-cli and the runner derives its socks5h URL from it.
+      WARP_PROXY_PORT: ${WARP_PROXY_PORT:-40000}
     volumes:
       - runner-state:/state
       - runner-work:/work

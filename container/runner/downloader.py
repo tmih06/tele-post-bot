@@ -10,9 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 from collections import deque
@@ -146,13 +148,40 @@ def _tail_text(lines: deque) -> str:
     return "\n".join(lines)[-2000:]
 
 
+def _terminate(process: subprocess.Popen) -> None:
+    try:
+        if process.poll() is None:
+            process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        if process.stdout is not None:
+            process.stdout.close()
+    except Exception:
+        pass
+
+
 def _run_capture(
     argv: list[str],
     config: RunnerConfig,
     timeout_sec: int,
     on_output: Callable[[str], None] | None = None,
 ) -> tuple[int, deque]:
-    """Run argv without a shell; stream merged output line by line."""
+    """Run argv without a shell; stream merged output line by line.
+
+    A reader thread feeds lines through a queue so the deadline is enforced
+    even when the child produces no output at all (a blocking readline loop
+    would wait forever). Any exception escaping this function, including a
+    LeaseLost raised by on_output, kills the child first: an orphaned
+    yt-dlp/ffmpeg must never outlive the runner's lease.
+    """
     tail: deque = deque(maxlen=50)
     try:
         process = subprocess.Popen(
@@ -167,21 +196,47 @@ def _run_capture(
         raise DownloadError("download", f"Could not start {_binary_name(argv)}: {exc}", retryable=False) from exc
     deadline = time.monotonic() + timeout_sec
     assert process.stdout is not None
+    lines: queue.Queue = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for line in process.stdout:  # type: ignore[union-attr]
+                lines.put(line)
+        except Exception:
+            pass
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
     try:
-        for line in process.stdout:
-            tail.append(line.rstrip())
-            if on_output is not None:
-                on_output(line)
-            if time.monotonic() > deadline:
-                process.kill()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise DownloadError(
                     "download",
                     f"Download timed out after {timeout_sec} seconds.",
                     retryable=True,
                 )
-        process.wait()
-    except DownloadError:
-        process.kill()
+            try:
+                item = lines.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            tail.append(item.rstrip())
+            if on_output is not None:
+                on_output(item)
+        try:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise DownloadError(
+                "download",
+                f"Download timed out after {timeout_sec} seconds.",
+                retryable=True,
+            ) from None
+    except BaseException:
+        _terminate(process)
         raise
     return process.returncode, tail
 
@@ -332,9 +387,13 @@ class Downloader:
             )
         part_path = os.path.join(dest_dir, "video.mp4.part")
         final_path = os.path.join(dest_dir, "video.mp4")
-        self.tikwm.download_to_file(
-            video.play_url, part_path, config.max_file_bytes, on_progress
-        )
+        try:
+            self.tikwm.download_to_file(
+                video.play_url, part_path, config.max_file_bytes, on_progress
+            )
+        except BaseException:
+            _safe_remove(part_path)
+            raise
         os.replace(part_path, final_path)
         return self._finalize(
             final_path, video.title or "Untitled video", video.duration_sec or None
@@ -576,7 +635,11 @@ class Downloader:
         try:
             returncode, tail = _run_capture(argv, self.config, self.config.download_timeout_sec)
         except DownloadError as exc:
+            _safe_remove(tmp_path)
             raise DownloadError("download", exc.message, retryable=exc.retryable) from exc
+        except BaseException:
+            _safe_remove(tmp_path)
+            raise
         if returncode != 0:
             _safe_remove(tmp_path)
             raise DownloadError(
@@ -609,13 +672,29 @@ def _sha256_of(file_path: str) -> str:
     return digest.hexdigest()
 
 
-def existing_file_matches(file_path: str, expected_size: int) -> bool:
+def existing_file_matches(
+    file_path: str, expected_size: int, expected_sha256: str = ""
+) -> bool:
+    """Reuse check for a recorded download: size, and sha256 when recorded.
+
+    The hash is verified whenever a real (64-hex) digest was stored, so a
+    same-size but different file (partial overwrite, stale artifact) is
+    never reused. Legacy/short digests fall back to the size check.
+    """
     if not file_path or expected_size <= 0:
         return False
     try:
-        return os.path.isfile(file_path) and os.path.getsize(file_path) == expected_size
+        if not os.path.isfile(file_path) or os.path.getsize(file_path) != expected_size:
+            return False
     except OSError:
         return False
+    digest = (expected_sha256 or "").strip().lower()
+    if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+        try:
+            return _sha256_of(file_path) == digest
+        except OSError:
+            return False
+    return True
 
 
 # shutil is used by operators/tests probing the environment; keep the import

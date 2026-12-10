@@ -11,12 +11,15 @@ than guessed at. TikWM allows about 1 request/second; calls are throttled.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable
+
+from .urlvalidate import validate_and_resolve
 
 DEFAULT_BASE_URL = "https://www.tikwm.com"
 _USER_AGENT = (
@@ -39,6 +42,44 @@ class PhotoPostError(TikwmError):
         super().__init__(message, retryable=False)
 
 
+def validate_play_url(url: str, validator=None) -> tuple[bool, str]:
+    """SSRF gate for TikWM-returned media URLs (untrusted third-party JSON).
+
+    Only https, and only hosts that pass the same literal + DNS checks as
+    user-supplied source URLs. Applied to the initial play URL, to every
+    redirect target, and to the final URL after redirects.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        return False, "TikWM video URL is not https; refusing to fetch it."
+    check = validator or validate_and_resolve
+    return check(url)
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses redirects to URLs that fail validate_play_url."""
+
+    def __init__(self, validator=None):
+        super().__init__()
+        self._validator = validator
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, reason = validate_play_url(newurl, self._validator)
+        if not ok:
+            raise TikwmError(
+                f"Refusing TikWM redirect to a URL that failed safety checks: {reason}",
+                retryable=False,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 @dataclass
 class TikwmVideo:
     play_url: str
@@ -56,12 +97,16 @@ class TikwmClient:
         fetch_json: Callable[[str], dict] | None = None,
         fetch_to_file: Callable[[str, str, int, Callable[[int | None], None] | None], int] | None = None,
         timeout_sec: float = 60.0,
+        url_validator=None,
+        opener_factory=None,
     ):
         self.base_url = base_url.rstrip("/")
         self.min_interval_sec = min_interval_sec
         self.sleep = sleep
         self.clock = clock
         self.timeout_sec = timeout_sec
+        self._url_validator = url_validator
+        self._opener_factory = opener_factory
         self._fetch_json = fetch_json or self._default_fetch_json
         self._fetch_to_file = fetch_to_file or self._default_fetch_to_file
         self._last_call_at: float | None = None
@@ -97,12 +142,34 @@ class TikwmClient:
         max_bytes: int,
         on_progress: Callable[[int | None], None] | None,
     ) -> int:
+        ok, reason = validate_play_url(url, self._url_validator)
+        if not ok:
+            raise TikwmError(
+                f"Refusing to download TikWM video URL: {reason}", retryable=False
+            )
         request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        handler = _ValidatingRedirectHandler(self._url_validator)
+        opener = (
+            self._opener_factory(handler)
+            if self._opener_factory is not None
+            else urllib.request.build_opener(handler)
+        )
         total_written = 0
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_sec) as response, open(
+            with opener.open(request, timeout=self.timeout_sec) as response, open(
                 dest_path, "wb"
             ) as handle:
+                final_url = response.geturl() if hasattr(response, "geturl") else ""
+                if final_url and final_url != url:
+                    final_ok, final_reason = validate_play_url(
+                        final_url, self._url_validator
+                    )
+                    if not final_ok:
+                        raise TikwmError(
+                            "Refusing TikWM download after redirect to a URL that "
+                            f"failed safety checks: {final_reason}",
+                            retryable=False,
+                        )
                 content_length = response.headers.get("Content-Length")
                 expected = int(content_length) if content_length else 0
                 while True:
@@ -119,9 +186,14 @@ class TikwmClient:
                     if on_progress is not None and expected > 0:
                         on_progress(min(100, int(total_written * 100 / expected)))
         except TikwmError:
+            _remove_quietly(dest_path)
             raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            _remove_quietly(dest_path)
             raise TikwmError(f"TikTok download failed: {exc}", retryable=True) from exc
+        except BaseException:
+            _remove_quietly(dest_path)
+            raise
         return total_written
 
     def fetch_video(self, page_url: str) -> TikwmVideo:
@@ -142,6 +214,13 @@ class TikwmClient:
         if not play or not isinstance(play, str):
             raise TikwmError("TikWM returned no playable video URL for that link.", retryable=True)
         play_url = urllib.parse.urljoin(f"{self.base_url}/", play)
+        url_ok, url_reason = validate_play_url(play_url, self._url_validator)
+        if not url_ok:
+            raise TikwmError(
+                "TikWM returned a video URL that failed safety checks "
+                f"({url_reason}); refusing to download it.",
+                retryable=False,
+            )
         duration = data.get("duration")
         return TikwmVideo(
             play_url=play_url,

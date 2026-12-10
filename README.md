@@ -66,15 +66,24 @@ Each step records durable state before the next step starts:
 
 - **Download** reuses a recorded local file of the expected size.
 - **R2 upload** HEADs the stable key first and reuses a matching object.
-- **TryPost** records the upload URL before the batch call. If the outcome
-  is ambiguous, the retry reconciles by matching created posts to that
-  media URL (`GET /posts`) instead of posting again. An expired upload
-  token (24 h) triggers one fresh upload and batch retry.
+- **TryPost** records reconciliation anchors before the batch call
+  (upload URL, media size + original filename, destination accounts,
+  content, batch start time). The batch call is never blind-retried on
+  network errors or 5xx — the response may have been lost after the batch
+  committed, with the single-use upload token spent — only pre-commit
+  429/409 responses retry. Because TryPost copies the media per
+  destination post (new URL per post), reconciliation matches per
+  destination account by media size + original filename, content, and
+  created-after time, listing posts without a `status` filter (the API
+  rejects `status=publishing`) and filtering locally. An expired-token
+  422 is reconciled the same way, never answered with a fresh upload.
+  If the outcome still cannot be proven, the job fails with "check
+  TryPost before resending" instead of risking a duplicate post.
 
-Known residual risks: a batch that succeeds server-side while its media
-URL cannot be matched, or two runners racing during a lease takeover
-window, can still duplicate. Leases plus reconciliation make this narrow,
-not impossible.
+Known residual risks: two runners racing during a lease takeover window
+can still duplicate. When reconciliation cannot prove the outcome the
+bot errs toward asking you to check TryPost before resending, rather
+than posting twice.
 
 ## Setup
 
@@ -86,6 +95,8 @@ with Docker (for example a small Oracle VPS).
 ### 1. Worker and queue (Cloudflare)
 
 ```bash
+git clone https://github.com/tmih06/tele-post-bot
+cd tele-post-bot
 bun install
 bun x wrangler login
 
@@ -105,13 +116,18 @@ bun x wrangler secret put ALLOWED_TELEGRAM_USER_IDS # your numeric Telegram ID(s
 bun run deploy
 ```
 
-Then register the webhook (`YOUR_TOKEN` and `YOUR_SECRET` are the values
-above, `YOUR_WORKER` is your `*.workers.dev` host):
+Then register the webhook. Enter the token and secret at prompts so they
+never appear in a typed command line or your shell history (`YOUR_WORKER`
+below is your `*.workers.dev` host, the only part to edit):
 
 ```bash
-curl "https://api.telegram.org/botYOUR_TOKEN/setWebhook" \
-  -H 'Content-Type: application/json' \
-  -d '{"url":"https://YOUR_WORKER/telegram","secret_token":"YOUR_SECRET","allowed_updates":["message"]}'
+read -rsp "Telegram bot token: " BOT_TOKEN; echo
+read -rsp "Webhook secret: " WEBHOOK_SECRET; echo
+curl -s -H 'Content-Type: application/json' --data @- \
+  "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" <<EOF
+{"url":"https://YOUR_WORKER/telegram","secret_token":"${WEBHOOK_SECRET}","allowed_updates":["message"]}
+EOF
+unset BOT_TOKEN WEBHOOK_SECRET
 ```
 
 For local development, copy `.dev.vars.example` to `.dev.vars`, fill it in,
@@ -122,12 +138,13 @@ run `bun run db:migrate:local`, then `bun run dev`.
 The runner makes outbound calls only. On a fresh VPS over SSH:
 
 ```bash
-# On the VPS: install Docker (Debian/Ubuntu)
-curl -fsSL https://get.docker.com | sh
+# On the VPS: install Docker (Debian/Ubuntu; the installer needs sudo)
+curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"   # then log out/in
 
-# Copy this repo to the VPS, then:
-cd clipdrop
+# Get this repo onto the VPS:
+git clone https://github.com/tmih06/tele-post-bot
+cd tele-post-bot
 cp .env.example .env
 nano .env        # WORKER_BASE_URL, RUNNER_SECRET, TRYPOST_API_KEY, R2 keys
 docker compose up -d --build
@@ -135,7 +152,12 @@ docker compose logs -f runner
 ```
 
 R2 keys come from the Cloudflare dashboard (R2 → Manage API tokens). Keep
-`.env` on the host only; it is gitignored.
+`.env` on the host only; it is gitignored. The runner refuses to start
+while required values still contain the `.env.example` placeholders
+(`replace-me`, `YOUR_...`): fill in real values first. After editing
+`.env`, recreate the container with `docker compose up -d` — values from
+`env_file` are read when the container is created, so a plain restart
+keeps running with the old values.
 
 Optional: cookies for sites that demand login. Export a Netscape-format
 `cookies.txt` from your browser, put it at `./secrets/cookies.txt` on the
@@ -183,18 +205,18 @@ Worker (secrets via `wrangler secret put`, plain vars in `wrangler.jsonc`):
 
 Runner (`.env`, see `.env.example` for every key):
 
-| Name                                                                       | Meaning                                                                                                                                        |
-| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WORKER_BASE_URL`, `RUNNER_SECRET`                                         | Worker API endpoint and token                                                                                                                  |
-| `TRYPOST_BASE_URL`                                                         | Default `https://app.trypost.it/api` (TryPost Cloud); override for self-hosted                                                                 |
-| `TRYPOST_API_KEY`                                                          | TryPost workspace API key (admin)                                                                                                              |
-| `POST_MODE`                                                                | `draft` (default), `queue`, or `now`                                                                                                           |
-| `TARGET_ACCOUNT_IDS`                                                       | Empty = all connected accounts that accept video                                                                                               |
-| `TIKTOK_PRIVACY_LEVEL`                                                     | Optional override (`PUBLIC_TO_EVERYONE`, `SELF_ONLY`, ...); default validated against TikTok creator info                                      |
-| `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | S3 API upload settings                                                                                                                         |
-| `MAX_FILE_BYTES`, `MAX_DURATION_SEC`                                       | Download guards                                                                                                                                |
-| `PROXY_URL`, `COOKIES_FILE`                                                | Optional yt-dlp-only egress/cookies; per-platform overrides `PROXY_URL_<PLATFORM>`, `COOKIES_FILE_<PLATFORM>` win (see bot-wall section above) |
-| `WARP_ENABLED`, `WARP_PROXY_URL`                                           | In-container Cloudflare WARP proxy (default `socks5h://127.0.0.1:40000`): YouTube egress + block retry, loopback only                          |
+| Name                                                                       | Meaning                                                                                                                                                                                                                                                      |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `WORKER_BASE_URL`, `RUNNER_SECRET`                                         | Worker API endpoint and token                                                                                                                                                                                                                                |
+| `TRYPOST_BASE_URL`                                                         | Default `https://app.trypost.it/api` (TryPost Cloud); override for self-hosted                                                                                                                                                                               |
+| `TRYPOST_API_KEY`                                                          | TryPost workspace API key (admin)                                                                                                                                                                                                                            |
+| `POST_MODE`                                                                | `draft` (default), `queue`, or `now`                                                                                                                                                                                                                         |
+| `TARGET_ACCOUNT_IDS`                                                       | Empty = all connected accounts that accept video                                                                                                                                                                                                             |
+| `TIKTOK_PRIVACY_LEVEL`                                                     | Optional override (`PUBLIC_TO_EVERYONE`, `SELF_ONLY`, ...); default validated against TikTok creator info                                                                                                                                                    |
+| `R2_ENDPOINT_URL`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | S3 API upload settings                                                                                                                                                                                                                                       |
+| `MAX_FILE_BYTES`, `MAX_DURATION_SEC`                                       | Download guards                                                                                                                                                                                                                                              |
+| `PROXY_URL`, `COOKIES_FILE`                                                | Optional yt-dlp-only egress/cookies; per-platform overrides `PROXY_URL_<PLATFORM>`, `COOKIES_FILE_<PLATFORM>` win (see bot-wall section above)                                                                                                               |
+| `WARP_ENABLED`, `WARP_PROXY_PORT`, `WARP_PROXY_URL`                        | In-container Cloudflare WARP proxy (default `socks5h://127.0.0.1:40000`): YouTube egress + block retry, loopback only. `WARP_PROXY_PORT` is the one knob for the loopback port (entrypoint and runner both use it); `WARP_PROXY_URL` overrides the whole URL |
 
 TryPost notes (from docs.trypost.it): 60 requests/minute per workspace,
 `Retry-After` on 429 is honoured by the runner, 409 is retried, upload

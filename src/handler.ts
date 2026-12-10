@@ -79,18 +79,20 @@ function numberField(body: unknown, key: string): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function doneMessage(job: JobRecord): string {
+function doneMessage(job: JobRecord, extraNote?: string | null): string {
   const count = job.trypostPostIds?.length ?? 0;
   const destinations = count > 0 ? ` (${count} post${count === 1 ? "" : "s"})` : "";
   const title =
     job.videoTitle !== null && job.videoTitle !== "" ? `\n${job.videoTitle}` : "";
+  const note = job.postNote ?? extraNote ?? null;
+  const noteText = note !== null && note !== "" ? `\nNote: ${note}` : "";
   switch (job.trypostMode) {
     case "queue":
-      return `Done. Queued in TryPost${destinations}.${title}`;
+      return `Done. Queued in TryPost${destinations}.${title}${noteText}`;
     case "now":
-      return `Done. Published to TryPost${destinations}.${title}`;
+      return `Done. Published to TryPost${destinations}.${title}${noteText}`;
     default:
-      return `Done. Saved as a draft in TryPost${destinations}.${title}`;
+      return `Done. Saved as a draft in TryPost${destinations}.${title}${noteText}`;
   }
 }
 
@@ -111,9 +113,25 @@ export function createApp(deps: AppDeps): {
 
   const notify = (ctx: WaitUntilContext, chatId: string, text: string): void => {
     ctx.waitUntil(
-      deps.sendMessage(chatId, text).catch(() => {
-        console.error("telegram reply failed");
-      }),
+      (async () => {
+        try {
+          const result: unknown = await deps.sendMessage(chatId, text);
+          if (
+            typeof result === "object" &&
+            result !== null &&
+            (result as { ok?: unknown }).ok === false
+          ) {
+            const description = (result as { description?: unknown }).description;
+            console.error(
+              typeof description === "string"
+                ? `telegram reply failed: ${description}`
+                : "telegram reply failed",
+            );
+          }
+        } catch {
+          console.error("telegram reply failed");
+        }
+      })(),
     );
   };
 
@@ -280,6 +298,7 @@ export function createApp(deps: AppDeps): {
       return json(400, { ok: false, error: "leaseToken required" });
     }
     const postIdsRaw = (body as Record<string, unknown> | null)?.trypostPostIds;
+    const postNote = stringField(body, "postNote") ?? stringField(body, "note");
     const updated = await repo.complete({
       jobId,
       leaseToken,
@@ -291,11 +310,12 @@ export function createApp(deps: AppDeps): {
         ? postIdsRaw.filter((entry): entry is string => typeof entry === "string")
         : undefined,
       trypostMode: stringField(body, "trypostMode"),
+      postNote: postNote === null ? undefined : postNote.slice(0, 1000),
     });
     if (updated === null) {
       return json(409, { ok: false, error: "lease_lost" });
     }
-    notify(ctx, updated.chatId, doneMessage(updated));
+    notify(ctx, updated.chatId, doneMessage(updated, postNote));
     return json(200, { ok: true, status: updated.status });
   };
 

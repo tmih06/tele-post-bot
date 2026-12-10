@@ -38,6 +38,16 @@ def _env_platform_overrides(prefix: str) -> dict:
     return overrides
 
 
+def _reject_placeholder(name: str, value: str) -> None:
+    """Startup guard: .env.example placeholders must never run as real config."""
+    lowered = (value or "").lower()
+    if "replace-me" in lowered or "your_" in lowered:
+        raise ValueError(
+            f"{name} still has the example placeholder value from .env.example; "
+            "set a real value in .env (then run: docker compose up -d)"
+        )
+
+
 def normalize_post_mode(raw: str) -> str:
     mode = raw.strip().lower()
     aliases = {
@@ -100,6 +110,12 @@ class RunnerConfig:
         runner_secret = os.environ.get("RUNNER_SECRET", "").strip()
         if runner_secret == "":
             raise ValueError("RUNNER_SECRET is required and must match the Worker secret")
+        _reject_placeholder("WORKER_BASE_URL", worker_base_url)
+        _reject_placeholder("RUNNER_SECRET", runner_secret)
+        _reject_placeholder("TRYPOST_API_KEY", os.environ.get("TRYPOST_API_KEY", ""))
+        _reject_placeholder("R2_ENDPOINT_URL", os.environ.get("R2_ENDPOINT_URL", ""))
+        _reject_placeholder("R2_ACCESS_KEY_ID", os.environ.get("R2_ACCESS_KEY_ID", ""))
+        _reject_placeholder("R2_SECRET_ACCESS_KEY", os.environ.get("R2_SECRET_ACCESS_KEY", ""))
         import socket
 
         runner_id = os.environ.get("RUNNER_ID", "").strip() or socket.gethostname()
@@ -133,8 +149,12 @@ class RunnerConfig:
             proxy_by_platform=_env_platform_overrides("PROXY_URL_"),
             cookies_by_platform=_env_platform_overrides("COOKIES_FILE_"),
             warp_enabled=os.environ.get("WARP_ENABLED", "1").strip() != "0",
+            # One knob: WARP_PROXY_PORT drives both entrypoint.sh (warp-cli
+            # proxy port) and this URL. WARP_PROXY_URL, when set, overrides
+            # the whole URL.
             warp_proxy_url=(
-                os.environ.get("WARP_PROXY_URL", "").strip() or "socks5h://127.0.0.1:40000"
+                os.environ.get("WARP_PROXY_URL", "").strip()
+                or f"socks5h://127.0.0.1:{_env_int('WARP_PROXY_PORT', 40000)}"
             ),
         )
 

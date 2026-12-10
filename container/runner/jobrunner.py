@@ -9,6 +9,9 @@ good step instead of re-downloading needlessly or posting twice.
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import threading
 import time
 from typing import Callable
 
@@ -110,21 +113,21 @@ class JobRunner:
             current_stage = "post"
             post_ids = self._post_step(job, state, report, result)
 
-            completed = self.worker.complete(
-                job_id,
-                lease_token,
-                {
-                    "r2Key": r2_key,
-                    "r2Size": result["sizeBytes"],
-                    "durationSec": result["durationSec"],
-                    "videoTitle": result["title"],
-                    "trypostPostIds": post_ids,
-                    "trypostMode": self.config.post_mode,
-                },
-            )
+            complete_payload = {
+                "r2Key": r2_key,
+                "r2Size": result["sizeBytes"],
+                "durationSec": result["durationSec"],
+                "videoTitle": result["title"],
+                "trypostPostIds": post_ids,
+                "trypostMode": self.config.post_mode,
+            }
+            skipped_notes = list(state.trypost.skipped_notes)
+            if skipped_notes:
+                complete_payload["postNote"] = "; ".join(skipped_notes)
+            completed = self.worker.complete(job_id, lease_token, complete_payload)
             if not completed:
                 return "lease_lost"
-            self._cleanup_file(state)
+            self._cleanup_job_dir(job_id, state)
             return "done"
         except LeaseLost:
             return "lease_lost"
@@ -155,7 +158,10 @@ class JobRunner:
 
     def _download_step(self, job: dict, state, report, url: str) -> dict:
         job_id = str(job.get("id") or "")
-        if existing_file_matches(state.file_path, state.file_size) and state.title:
+        if (
+            existing_file_matches(state.file_path, state.file_size, state.file_sha256)
+            and state.title
+        ):
             report("download", 100, "Reusing the already-downloaded file.")
             return {
                 "filePath": state.file_path,
@@ -206,16 +212,50 @@ class JobRunner:
             report("upload", 100, "Already stored; reusing the stored copy.")
             return
 
-        self.uploader.upload(
-            result["filePath"],
-            r2_key,
-            job_id,
-            on_progress=lambda percent: report("upload", percent),
+        self._upload_with_heartbeat(
+            report, str(result["filePath"]), r2_key, job_id
         )
         state.uploaded = True
         state.stage = "uploaded"
         self.state_store.save(state)
         report("upload", 100)
+
+    def _upload_with_heartbeat(self, report, file_path: str, r2_key: str, job_id: str) -> None:
+        """Upload while a heartbeat thread renews the lease.
+
+        boto3 transfer callbacks can be sparse on slow links (one per part),
+        so without this a long upload could outlive the lease window between
+        progress reports. A lost lease in the heartbeat thread is surfaced
+        after the upload returns, before the next step starts.
+        """
+        lost: dict = {}
+        stop = threading.Event()
+        interval = max(0.05, float(self.config.progress_min_interval_sec))
+
+        def _beat() -> None:
+            while not stop.wait(interval):
+                try:
+                    report("upload", None)
+                except LeaseLost as exc:
+                    lost["exc"] = exc
+                    return
+                except Exception:
+                    return
+
+        thread = threading.Thread(target=_beat, daemon=True)
+        thread.start()
+        try:
+            self.uploader.upload(
+                file_path,
+                r2_key,
+                job_id,
+                on_progress=lambda percent: report("upload", percent),
+            )
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
+        if "exc" in lost:
+            raise lost["exc"]
 
     def _post_step(self, job: dict, state, report, result: dict) -> list[str]:
         if state.trypost.phase == "done" and state.trypost.post_ids:
@@ -231,59 +271,185 @@ class JobRunner:
         report("post", 0, "Posting to TryPost…")
         client = self.trypost_factory()
         caption = resolve_caption(job.get("caption"), str(result.get("title") or state.title))
-        destinations = self._resolve_destinations(client, caption, str(result.get("title") or state.title))
+        destinations, skipped_notes = self._resolve_destinations(
+            client, caption, str(result.get("title") or state.title), result
+        )
         if not destinations:
+            detail = "No connected TryPost accounts accept video (check TARGET_ACCOUNT_IDS)."
+            if skipped_notes:
+                detail += " Skipped: " + "; ".join(skipped_notes)
+            raise JobFailure("post", detail, retryable=False)
+
+        # A previous attempt left the batch outcome ambiguous (lost
+        # response, 5xx, or an expired-token 422). Reconcile per destination
+        # before doing anything else; if the posts cannot be proven to
+        # exist, fail instead of risking a duplicate batch. A fresh upload
+        # is only ever started from phase "none", which definitive
+        # pre-commit rejections reset to below.
+        if state.trypost.phase == "started":
+            post_ids, found_count, expected_count = self._reconcile(
+                client, state, destinations, result
+            )
+            if expected_count > 0 and found_count >= expected_count and post_ids:
+                self._finish_posting(state, post_ids, skipped_notes)
+                report("post", 100)
+                return post_ids
             raise JobFailure(
                 "post",
-                "No connected TryPost accounts accept video (check TARGET_ACCOUNT_IDS).",
-                retryable=False,
+                self._ambiguous_message(
+                    f"TryPost batch outcome is unproven (found {found_count} of "
+                    f"{expected_count} expected posts)."
+                ),
+                retryable=True,
             )
 
-        # Reconcile first when a previous attempt may have posted already:
-        # the batch outcome can be ambiguous (lost response), and re-posting
-        # would duplicate it. The upload URL returned by POST /uploads is
-        # the media URL on created posts, so it anchors the match.
-        if state.trypost.phase == "started" and state.trypost.upload_url:
-            found = client.find_posts_by_media_url(
-                state.trypost.upload_url, len(destinations)
-            )
-            if len(found) >= len(destinations):
-                post_ids = [str(p.get("id")) for p in found if p.get("id")]
-                state.trypost = TryPostState(phase="done", upload_url=state.trypost.upload_url, post_ids=post_ids)
-                self.state_store.save(state)
-                return post_ids
-
-        payload = self._upload_and_build_payload(client, state, result, caption, destinations)
+        payload = self._upload_and_build_payload(
+            client, state, result, caption, destinations, skipped_notes
+        )
         try:
             posts = client.create_posts_batch(payload)
         except TryPostError as exc:
-            if self._is_expired_upload(exc) and state.trypost.upload_url:
-                # Stored token aged out between attempts; re-upload once and
-                # retry the batch with a fresh token.
-                state.trypost = TryPostState(phase="none")
-                self.state_store.save(state)
-                payload = self._upload_and_build_payload(client, state, result, caption, destinations)
-                posts = client.create_posts_batch(payload)
-            else:
-                raise JobFailure("post", self._trypost_message(exc), retryable=exc.retryable) from exc
+            if exc.may_have_committed:
+                # Network/5xx: the batch may have committed server-side.
+                # Keep phase "started" so the next attempt reconciles
+                # instead of reposting.
+                raise JobFailure(
+                    "post", self._ambiguous_message(self._trypost_message(exc)[:700]), retryable=True
+                ) from exc
+            if self._is_expired_upload(exc):
+                # A spent/expired token can mean an earlier call with this
+                # token committed. Reconcile first; never fresh-upload and
+                # repost on this signal alone.
+                post_ids, found_count, expected_count = self._reconcile(
+                    client, state, destinations, result
+                )
+                if expected_count > 0 and found_count >= expected_count and post_ids:
+                    self._finish_posting(state, post_ids, skipped_notes)
+                    report("post", 100)
+                    return post_ids
+                raise JobFailure(
+                    "post",
+                    self._ambiguous_message(self._trypost_message(exc)[:700]),
+                    retryable=True,
+                ) from exc
+            # Definitive pre-commit rejection (429/409 exhausted, other
+            # 422s, 4xx): nothing was created, so a later attempt may
+            # safely upload fresh.
+            state.trypost = TryPostState(phase="none", skipped_notes=list(skipped_notes))
+            self.state_store.save(state)
+            raise JobFailure("post", self._trypost_message(exc), retryable=exc.retryable) from exc
 
         post_ids = [str(p.get("id")) for p in posts if p.get("id")]
         if not post_ids:
             raise JobFailure("post", "TryPost accepted the batch but returned no posts.", retryable=True)
-        state.trypost = TryPostState(
-            phase="done",
-            upload_url=state.trypost.upload_url,
-            post_ids=post_ids,
-        )
-        state.stage = "posted"
-        self.state_store.save(state)
+        self._finish_posting(state, post_ids, skipped_notes)
         report("post", 100)
         return post_ids
 
-    def _upload_and_build_payload(self, client, state, result, caption, destinations) -> dict:
-        upload = client.upload_media(str(result["filePath"]))
+    def _ambiguous_message(self, detail: str) -> str:
+        return (
+            f"{detail} TryPost may already have created this post; "
+            "check TryPost before resending this video."
+        )
+
+    def _finish_posting(self, state, post_ids: list[str], skipped_notes: list[str]) -> None:
+        previous = state.trypost
+        state.trypost = TryPostState(
+            phase="done",
+            upload_url=previous.upload_url,
+            post_ids=list(post_ids),
+            upload_size=previous.upload_size,
+            upload_filename=previous.upload_filename,
+            destination_account_ids=list(previous.destination_account_ids),
+            content=previous.content,
+            batch_started_at=previous.batch_started_at,
+            skipped_notes=list(previous.skipped_notes or skipped_notes),
+        )
+        state.stage = "posted"
+        self.state_store.save(state)
+
+    def _statuses_for_mode(self) -> tuple[str, ...]:
+        return {
+            "draft": ("draft",),
+            "queue": ("scheduled", "pending_approval"),
+            "now": ("publishing", "published"),
+        }.get(self.config.post_mode, ("draft",))
+
+    def _reconcile(self, client, state, destinations: list[dict], result: dict):
+        """(ordered post ids, found count, expected count) for state batch."""
+        trypost = state.trypost
+        expected_ids = list(trypost.destination_account_ids) or [
+            str(d.get("social_account_id") or "") for d in destinations
+        ]
+        expected_ids = [a for a in expected_ids if a]
+        if not expected_ids:
+            return [], 0, 0
+        posts: list[dict] = []
+        reconcile = getattr(client, "reconcile_batch_posts", None)
+        if callable(reconcile):
+            posts = (
+                reconcile(
+                    expected_account_ids=expected_ids,
+                    upload_url=trypost.upload_url,
+                    upload_size=int(
+                        trypost.upload_size
+                        or result.get("sizeBytes")
+                        or state.file_size
+                        or 0
+                    ),
+                    upload_filename=trypost.upload_filename,
+                    content=trypost.content,
+                    created_after=trypost.batch_started_at or None,
+                    statuses=self._statuses_for_mode(),
+                )
+                or []
+            )
+        elif trypost.upload_url and callable(getattr(client, "find_posts_by_media_url", None)):
+            posts = client.find_posts_by_media_url(trypost.upload_url, len(expected_ids)) or []
+        posts = [p for p in posts if isinstance(p, dict) and p.get("id")]
+        by_account: dict[str, str] = {}
+        for post in posts:
+            account = post.get("social_account")
+            account_id = ""
+            if isinstance(account, dict):
+                account_id = str(account.get("id") or "")
+            account_id = account_id or str(post.get("social_account_id") or "")
+            if account_id and account_id in expected_ids and account_id not in by_account:
+                by_account[account_id] = str(post["id"])
+        if len(by_account) == len(expected_ids):
+            return [by_account[a] for a in expected_ids], len(by_account), len(expected_ids)
+        return [str(p["id"]) for p in posts], len(posts), len(expected_ids)
+
+    def _upload_and_build_payload(self, client, state, result, caption, destinations, skipped_notes) -> dict:
+        try:
+            upload = client.upload_media(str(result["filePath"]))
+        except TryPostError as exc:
+            # No batch was started, so a later attempt may upload fresh.
+            raise JobFailure("post", self._trypost_message(exc), retryable=exc.retryable) from exc
         upload_url = str(upload.get("url") or "")
-        state.trypost = TryPostState(phase="started", upload_url=upload_url)
+        try:
+            upload_size = int(upload.get("size") or 0)
+        except (TypeError, ValueError):
+            upload_size = 0
+        upload_size = int(result.get("sizeBytes") or upload_size or 0)
+        upload_filename = str(
+            upload.get("original_filename")
+            or os.path.basename(str(result.get("filePath") or ""))
+            or "video.mp4"
+        )
+        # Record every reconciliation anchor BEFORE the batch call.
+        state.trypost = TryPostState(
+            phase="started",
+            upload_url=upload_url,
+            upload_size=upload_size,
+            upload_filename=upload_filename,
+            destination_account_ids=[
+                str(d.get("social_account_id") or "") for d in destinations
+            ],
+            content=caption,
+            batch_started_at=time.time(),
+            skipped_notes=list(skipped_notes),
+        )
         self.state_store.save(state)
         return build_batch_payload(
             self.config.post_mode,
@@ -292,14 +458,26 @@ class JobRunner:
             destinations,
         )
 
-    def _resolve_destinations(self, client, caption: str, video_title: str) -> list[dict]:
+    def _resolve_destinations(self, client, caption: str, video_title: str, result: dict):
+        """(destinations, skipped_notes) with per-destination preflight.
+
+        In queue/now modes one destination that TryPost would reject with
+        422 (TikTok cannot post / video too long for the account, Discord
+        without a channel, Pinterest without a board, Instagram caption
+        over 5 hashtags) must not fail the whole batch: it is skipped and
+        the note travels to the user's done reply. Drafts need none of
+        these settings, so preflight only applies when publishing.
+        """
         try:
             accounts = client.list_social_accounts()
         except TryPostError as exc:
             raise JobFailure("post", self._trypost_message(exc), retryable=exc.retryable) from exc
 
+        publishing = self.config.post_mode != "draft"
+        duration_sec = float(result.get("durationSec") or result.get("duration_sec") or 0)
         wanted = set(self.config.target_account_ids)
         destinations: list[dict] = []
+        skipped_notes: list[str] = []
         for account in accounts:
             if str(account.get("status") or "") != "connected":
                 continue
@@ -310,9 +488,39 @@ class JobRunner:
             if not wanted and platform not in PLATFORM_VIDEO_CONTENT_TYPE:
                 continue
 
+            if publishing and platform == "discord" and not self.config.discord_channel_id:
+                skipped_notes.append(
+                    "Discord destination skipped: DISCORD_CHANNEL_ID is not set."
+                )
+                continue
+            if publishing and platform == "pinterest" and not self.config.pinterest_board_id:
+                skipped_notes.append(
+                    "Pinterest destination skipped: PINTEREST_BOARD_ID is not set."
+                )
+                continue
+
             tiktok_privacy = None
-            if platform == "tiktok" and self.config.post_mode != "draft":
-                tiktok_privacy = self._resolve_tiktok_privacy(client, account_id)
+            if platform == "tiktok" and publishing:
+                info = self._fetch_tiktok_creator_info(client, account_id)
+                if info.get("can_post") is False:
+                    skipped_notes.append(
+                        "TikTok destination skipped: TikTok says this account cannot post right now."
+                    )
+                    continue
+                max_duration = info.get("max_video_post_duration_sec")
+                if (
+                    isinstance(max_duration, (int, float))
+                    and duration_sec > 0
+                    and duration_sec > float(max_duration)
+                ):
+                    skipped_notes.append(
+                        f"TikTok destination skipped: video is {int(duration_sec)}s but this "
+                        f"TikTok account allows at most {int(max_duration)}s."
+                    )
+                    continue
+                tiktok_privacy = pick_tiktok_privacy(
+                    self.config.tiktok_privacy_level, info
+                )
             destination = destination_for_account(
                 account,
                 caption,
@@ -322,17 +530,24 @@ class JobRunner:
                 discord_channel_id=self.config.discord_channel_id,
                 pinterest_board_id=self.config.pinterest_board_id,
             )
-            if destination is not None:
-                destinations.append(destination)
-        return destinations
+            if destination is None:
+                continue
+            if publishing and platform in ("instagram", "instagram-facebook"):
+                hashtag_count = len(re.findall(r"#\w+", str(destination.get("content") or "")))
+                if hashtag_count > 5:
+                    skipped_notes.append(
+                        f"Instagram destination skipped: caption has {hashtag_count} hashtags "
+                        "(Instagram allows at most 5)."
+                    )
+                    continue
+            destinations.append(destination)
+        return destinations, skipped_notes
 
-    def _resolve_tiktok_privacy(self, client, account_id: str) -> str:
-        configured = self.config.tiktok_privacy_level
+    def _fetch_tiktok_creator_info(self, client, account_id: str) -> dict:
         try:
-            info = client.get_tiktok_creator_info(account_id)
+            return client.get_tiktok_creator_info(account_id)
         except TryPostError as exc:
             raise JobFailure("post", self._trypost_message(exc), retryable=exc.retryable) from exc
-        return pick_tiktok_privacy(configured, info)
 
     # -- failure/cleanup ----------------------------------------------------------
 
@@ -359,18 +574,52 @@ class JobRunner:
         job_id = str(job.get("id") or "")
         clean_message = self.config.redact(str(message))[:1000]
         try:
-            self.worker.fail(job_id, lease_token, stage, clean_message, retryable)
+            result = self.worker.fail(job_id, lease_token, stage, clean_message, retryable)
         except WorkerUnavailable:
             return
-        if not retryable:
-            self._cleanup_file(state)
+        # The Worker's returned status is authoritative: a retryable error
+        # on the last attempt still ends terminally ("failed"), and only a
+        # "pending" (requeued) job may keep its files for the next attempt.
+        if self._worker_failure_is_terminal(result, retryable):
+            self._cleanup_job_dir(job_id, state)
 
-    def _cleanup_file(self, state) -> None:
-        if state.file_path:
+    @staticmethod
+    def _worker_failure_is_terminal(result, retryable: bool) -> bool:
+        if isinstance(result, str):
+            return result == "failed"
+        if isinstance(result, dict):
+            return result.get("status") == "failed"
+        if result is True:
+            # Legacy boolean clients: success means the fail was recorded;
+            # terminal exactly when the error itself was not retryable.
+            return not retryable
+        return False
+
+    def _cleanup_job_dir(self, job_id: str, state) -> None:
+        effective_id = job_id or str(getattr(state, "job_id", "") or "")
+        removed_file = str(getattr(state, "file_path", "") or "")
+        if effective_id:
+            job_dir = os.path.join(self.config.work_dir, effective_id)
+            _remove_tree(job_dir)
+        if removed_file:
             try:
-                os.unlink(state.file_path)
+                os.unlink(removed_file)
             except OSError:
                 pass
-            state.file_path = ""
-            state.file_size = 0
+        state.file_path = ""
+        state.file_size = 0
+        state.file_sha256 = ""
+        # The job will never run again from this state; drop the record so
+        # the startup sweep can reclaim anything left behind.
+        delete = getattr(self.state_store, "delete", None)
+        if callable(delete):
+            delete(effective_id or state.job_id)
+        else:
             self.state_store.save(state)
+
+    def _cleanup_file(self, state) -> None:
+        self._cleanup_job_dir(str(getattr(state, "job_id", "") or ""), state)
+
+
+def _remove_tree(path: str) -> None:
+    shutil.rmtree(path, ignore_errors=True)

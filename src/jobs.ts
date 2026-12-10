@@ -47,6 +47,8 @@ export interface JobRecord {
   durationSec: number | null;
   trypostPostIds: Array<string> | null;
   trypostMode: string | null;
+  /** Runner note for the done reply (skipped destinations), if any. */
+  postNote?: string | null;
   error: string | null;
   errorStage: string | null;
   createdAt: number;
@@ -78,6 +80,7 @@ interface JobRow {
   duration_sec: number | null;
   trypost_post_ids: string | null;
   trypost_mode: string | null;
+  post_note: string | null;
   error: string | null;
   error_stage: string | null;
   created_at: number;
@@ -121,6 +124,7 @@ function toRecord(row: JobRow): JobRecord {
     durationSec: row.duration_sec,
     trypostPostIds: postIds,
     trypostMode: row.trypost_mode,
+    postNote: row.post_note ?? null,
     error: row.error,
     errorStage: row.error_stage,
     createdAt: row.created_at,
@@ -158,6 +162,7 @@ export interface CompleteInput {
   videoTitle?: string | null;
   trypostPostIds?: Array<string>;
   trypostMode?: string | null;
+  postNote?: string | null;
 }
 
 export interface FailInput {
@@ -190,7 +195,19 @@ function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-export function createD1JobRepo(db: D1Database): JobRepo {
+/** Minimal prepared-statement surface the repo needs (D1 satisfies it). */
+export interface JobPreparedStatement {
+  bind(...values: Array<unknown>): JobPreparedStatement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: Array<T> }>;
+  run(): Promise<unknown>;
+}
+
+export interface JobDatabase {
+  prepare(query: string): JobPreparedStatement;
+}
+
+export function createD1JobRepo(db: JobDatabase): JobRepo {
   const recordEvent = async (
     jobId: string,
     stage: string,
@@ -258,7 +275,7 @@ export function createD1JobRepo(db: D1Database): JobRepo {
         .prepare(
           `SELECT * FROM jobs
            WHERE status = 'processing'
-             AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
              AND attempts >= max_attempts`,
         )
         .bind(now)
@@ -272,7 +289,7 @@ export function createD1JobRepo(db: D1Database): JobRepo {
                  error = 'Runner lease expired before the job finished.',
                  error_stage = stage, lease_token = NULL,
                  finished_at = ?, updated_at = ?
-             WHERE id = ? AND lease_token = ?
+             WHERE id = ? AND status = 'processing' AND lease_token IS ?
              RETURNING *`,
           )
           .bind(now, now, row.id, row.lease_token)
@@ -299,8 +316,8 @@ export function createD1JobRepo(db: D1Database): JobRepo {
              SELECT id FROM jobs
              WHERE (status = 'pending'
                     OR (status = 'processing'
-                        AND lease_expires_at IS NOT NULL
-                        AND lease_expires_at <= ?))
+                        AND (lease_expires_at IS NULL
+                             OR lease_expires_at <= ?)))
                AND attempts < max_attempts
              ORDER BY created_at ASC, id ASC
              LIMIT 1
@@ -357,6 +374,7 @@ export function createD1JobRepo(db: D1Database): JobRepo {
                video_title = COALESCE(?, video_title),
                trypost_post_ids = COALESCE(?, trypost_post_ids),
                trypost_mode = COALESCE(?, trypost_mode),
+               post_note = COALESCE(?, post_note),
                lease_token = NULL, finished_at = ?, updated_at = ?
            WHERE id = ? AND lease_token = ? AND status = 'processing'
            RETURNING *`,
@@ -372,6 +390,9 @@ export function createD1JobRepo(db: D1Database): JobRepo {
             ? null
             : JSON.stringify(input.trypostPostIds),
           input.trypostMode ?? null,
+          input.postNote === undefined || input.postNote === null
+            ? null
+            : truncate(input.postNote, 1000),
           now,
           now,
           input.jobId,

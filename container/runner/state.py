@@ -22,9 +22,23 @@ from dataclasses import asdict, dataclass, field
 
 @dataclass
 class TryPostState:
-    phase: str = "none"  # none | started | done
+    # none: no batch in flight (safe to upload fresh).
+    # started: a batch call may have committed; its outcome is ambiguous
+    #   until reconciliation proves otherwise. Never re-post from here.
+    # done: post_ids are recorded.
+    phase: str = "none"
     upload_url: str = ""
     post_ids: list[str] = field(default_factory=list)
+    # Reconciliation anchors, recorded before the batch call. TryPost copies
+    # the media per destination (new url/path per post), so the upload URL
+    # alone matches at most one post; size + original_filename, the
+    # destination account, the content, and created-after carry the match.
+    upload_size: int = 0
+    upload_filename: str = ""
+    destination_account_ids: list[str] = field(default_factory=list)
+    content: str = ""
+    batch_started_at: float = 0.0  # epoch seconds, wall clock
+    skipped_notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -61,6 +75,14 @@ class JobState:
                 phase=str(trypost_data.get("phase", "none")),
                 upload_url=str(trypost_data.get("upload_url", "")),
                 post_ids=[str(p) for p in trypost_data.get("post_ids", [])],
+                upload_size=int(trypost_data.get("upload_size", 0) or 0),
+                upload_filename=str(trypost_data.get("upload_filename", "")),
+                destination_account_ids=[
+                    str(a) for a in trypost_data.get("destination_account_ids", [])
+                ],
+                content=str(trypost_data.get("content", "")),
+                batch_started_at=float(trypost_data.get("batch_started_at", 0) or 0),
+                skipped_notes=[str(s) for s in trypost_data.get("skipped_notes", [])],
             ),
         )
 
@@ -83,6 +105,12 @@ class StateStore:
                 return JobState.from_dict(json.load(handle))
         except (OSError, ValueError, TypeError):
             return JobState(job_id=job_id)
+
+    def delete(self, job_id: str) -> None:
+        try:
+            os.unlink(self.path_for(job_id))
+        except OSError:
+            pass
 
     def save(self, state: JobState) -> None:
         os.makedirs(self.state_dir, exist_ok=True)

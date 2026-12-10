@@ -9,9 +9,11 @@ tokens), or message bodies.
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from typing import Callable
@@ -36,6 +38,63 @@ def _touch_alive() -> None:
             handle.write(str(int(time.time())))
     except OSError:
         pass
+
+
+_PARTIAL_MARKERS = (".part", ".ytdl", ".temp", ".normalized.mp4")
+
+
+def _is_partial_name(name: str) -> bool:
+    return any(marker in name for marker in _PARTIAL_MARKERS)
+
+
+def sweep_work_dir(config: RunnerConfig) -> int:
+    """Reclaim leaked work files on startup; returns dirs removed.
+
+    - A job directory with no state file is an orphan (its state was
+      cleaned up, or it crashed before saving): remove it whole.
+    - In a job directory that still has state, remove partial artifacts
+      (.part/.ytdl/.temp/.normalized) but keep the recorded download, which
+      a retried job may legitimately reuse.
+    """
+    removed_dirs = 0
+    if not os.path.isdir(config.work_dir):
+        return 0
+    store = StateStore(config.state_dir)
+    for name in sorted(os.listdir(config.work_dir)):
+        path = os.path.join(config.work_dir, name)
+        if not os.path.isdir(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if not os.path.isfile(store.path_for(name)):
+            shutil.rmtree(path, ignore_errors=True)
+            removed_dirs += 1
+            continue
+        state = store.load(name)
+        keep_name = ""
+        if state.file_path and os.path.dirname(state.file_path) == path:
+            keep_name = os.path.basename(state.file_path)
+        for entry in sorted(os.listdir(path)):
+            if entry == keep_name or not _is_partial_name(entry):
+                continue
+            entry_path = os.path.join(path, entry)
+            if os.path.isfile(entry_path):
+                try:
+                    os.unlink(entry_path)
+                except OSError:
+                    pass
+    return removed_dirs
+
+
+def _heartbeat_loop(should_stop, interval_sec: float, touch=_touch_alive, sleep=time.sleep) -> None:
+    """Touch the alive file periodically, including during long jobs."""
+    while not should_stop():
+        sleep(interval_sec)
+        if should_stop():
+            break
+        touch()
 
 
 def _host_of(url: str) -> str:
@@ -68,6 +127,23 @@ def poll_loop(
         f"runner {config.runner_id} polling {config.worker_base_url} "
         f"(mode={config.post_mode}, host={socket.gethostname()})"
     )
+    # Keep /tmp/runner-alive fresh during long jobs too, not only between
+    # poll iterations, so the healthcheck reflects a live process.
+    heartbeat_stop = threading.Event()
+    heartbeat = threading.Thread(
+        target=_heartbeat_loop,
+        args=(heartbeat_stop.is_set, 15.0),
+        daemon=True,
+    )
+    heartbeat.start()
+    try:
+        return _poll_loop_inner(config, runner, stop, sleep, backoff)
+    finally:
+        heartbeat_stop.set()
+        heartbeat.join(timeout=2.0)
+
+
+def _poll_loop_inner(config, runner, stop, sleep, backoff) -> None:
     while not stop():
         _touch_alive()
         try:
@@ -96,6 +172,12 @@ def main() -> int:
 
     os.makedirs(config.state_dir, exist_ok=True)
     os.makedirs(config.work_dir, exist_ok=True)
+    try:
+        removed = sweep_work_dir(config)
+        if removed:
+            _log(f"startup sweep removed {removed} orphaned job dir(s)")
+    except OSError as exc:
+        _log(f"startup sweep failed ({exc.__class__.__name__}); continuing")
 
     stopping = {"flag": False}
 
