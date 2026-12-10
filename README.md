@@ -206,7 +206,12 @@ automated downloads. Built-in routes cover the known cases without any
 configuration: YouTube goes through the in-container Cloudflare WARP proxy
 (loopback socks5, registration persisted in the `warp-state` volume, no
 NET_ADMIN needed), TikTok goes through the TikWM API, and other sites
-retry once through WARP after a block error.
+retry once through WARP after a block error. YouTube bot blocks are
+intermittent per WARP session, so the runner also retries those once
+in-process (fresh WARP session where WARP is the egress, plus YouTube's
+`android_vr` player client); if still blocked, the job is reported
+retryable and the queue tries again on a later attempt. Private,
+age-restricted, and login-gated videos still fail immediately.
 
 If a failure reply still names a bot wall, it tells you exactly which
 runner variables to set. Both knobs apply to yt-dlp traffic only — never

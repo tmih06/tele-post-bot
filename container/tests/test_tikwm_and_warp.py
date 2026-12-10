@@ -205,6 +205,147 @@ class WarpRetryTests(unittest.TestCase):
             self.assertEqual(calls, [None])
 
 
+_BOT_BLOCK_MESSAGE = (
+    "yt-dlp could not read that link: ERROR: [youtube] abc: "
+    "Sign in to confirm you're not a bot. Use --cookies to authenticate. "
+    "youtube is blocking automated downloads from this runner. "
+    "Fix on the runner: set PROXY_URL_YOUTUBE (http/socks5, yt-dlp only) "
+    "and/or COOKIES_FILE_YOUTUBE (Netscape cookies), then resend the link."
+)
+
+
+class YouTubeBotBlockRetryTests(unittest.TestCase):
+    def make_downloader(self, warp_enabled=True, warp_cli_runner=None):
+        self.warp_calls = []
+        self.sleeps = []
+
+        def recording_warp_cli(argv):
+            self.warp_calls.append(list(argv))
+            if warp_cli_runner is not None:
+                return warp_cli_runner(argv)
+            return True
+
+        config = make_config(warp_enabled=warp_enabled)
+        return Downloader(
+            config,
+            warp_cli_runner=recording_warp_cli,
+            sleep=lambda seconds: self.sleeps.append(seconds),
+        )
+
+    def fake_attempts(self, downloader, outcomes):
+        """outcomes: list of DownloadError to raise, or None for success."""
+        self.attempt_calls = []
+
+        def fake_attempt(url, dest_dir, on_progress, force_proxy=None, player_client=None):
+            self.attempt_calls.append(player_client)
+            outcome = outcomes[len(self.attempt_calls) - 1]
+            if outcome is not None:
+                raise outcome
+            return DownloadResult(
+                file_path=os.path.join(dest_dir, "video.mp4"),
+                title="Recovered",
+                duration_sec=5.0,
+                width=1280,
+                height=720,
+                size_bytes=10,
+                sha256="x",
+            )
+
+        downloader._attempt_yt_dlp = fake_attempt
+
+    def test_bot_block_reconnects_warp_and_retries_with_android_vr(self):
+        downloader = self.make_downloader()
+        self.fake_attempts(
+            downloader,
+            [DownloadError("download", _BOT_BLOCK_MESSAGE, retryable=False), None],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Recovered")
+        self.assertEqual(
+            self.warp_calls,
+            [
+                ["warp-cli", "--accept-tos", "disconnect"],
+                ["warp-cli", "--accept-tos", "connect"],
+            ],
+        )
+        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(self.sleeps, [])
+
+    def test_still_blocked_after_retry_is_retryable_with_delay(self):
+        downloader = self.make_downloader()
+        self.fake_attempts(
+            downloader,
+            [
+                DownloadError("download", _BOT_BLOCK_MESSAGE, retryable=False),
+                DownloadError("download", _BOT_BLOCK_MESSAGE, retryable=False),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DownloadError) as caught:
+                downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertTrue(caught.exception.retryable)
+        self.assertIn("retried automatically", caught.exception.message)
+        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(len(self.sleeps), 1)
+        self.assertGreaterEqual(self.sleeps[0], 10)
+
+    def test_private_and_age_restricted_still_fail_fast_without_retry(self):
+        for message in (
+            "yt-dlp failed: Video unavailable. This video is private.",
+            "Sign in to confirm your age. This video is age-restricted.",
+            "ERROR: Private video. Sign in if you've been granted access",
+        ):
+            downloader = self.make_downloader()
+            self.fake_attempts(
+                downloader,
+                [DownloadError("download", message, retryable=False), None],
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(DownloadError) as caught:
+                    downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+            self.assertFalse(caught.exception.retryable, message)
+            self.assertEqual(self.attempt_calls, [None], message)
+            self.assertEqual(self.warp_calls, [], message)
+            self.assertEqual(self.sleeps, [], message)
+
+    def test_warp_reconnect_failure_is_skipped_and_android_retry_still_runs(self):
+        def broken_warp_cli(argv):
+            raise RuntimeError("warp-cli denied for unprivileged user")
+
+        downloader = self.make_downloader(warp_cli_runner=broken_warp_cli)
+        self.fake_attempts(
+            downloader,
+            [DownloadError("download", _BOT_BLOCK_MESSAGE, retryable=False), None],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Recovered")
+        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+
+    def test_no_warp_reconnect_when_warp_is_not_the_egress(self):
+        downloader = self.make_downloader(warp_enabled=False)
+        self.fake_attempts(
+            downloader,
+            [DownloadError("download", _BOT_BLOCK_MESSAGE, retryable=False), None],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Recovered")
+        self.assertEqual(self.warp_calls, [])
+        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+
+    def test_player_client_reaches_yt_dlp_argv(self):
+        downloader = self.make_downloader()
+        argv = downloader._base_argv(
+            "https://www.youtube.com/watch?v=abc", player_client="android_vr"
+        )
+        self.assertIn("--extractor-args", argv)
+        self.assertIn("youtube:player_client=android_vr", argv)
+        plain = downloader._base_argv("https://www.youtube.com/watch?v=abc")
+        self.assertNotIn("--extractor-args", plain)
+
+
 class FinalizeVerificationTests(unittest.TestCase):
     def test_non_video_bytes_are_rejected_before_upload(self):
         config = make_config()

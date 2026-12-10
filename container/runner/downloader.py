@@ -124,6 +124,23 @@ _BOT_BLOCK_MARKERS = (
     "age-restricted",
 )
 
+# YouTube's bot wall ("Sign in to confirm you're not a bot") is intermittent
+# per WARP session: a fresh WARP session and/or the android_vr player client
+# often passes right away, so that one case gets an in-process retry (see
+# Downloader._youtube_bot_block_retry) and, if still blocked, a retryable
+# failure so the queue tries again on a later attempt. Deliberately not
+# matched: age gates ("confirm your age", age-restricted) and private or
+# loginwall videos, which no retry fixes and which must keep failing fast
+# via _NON_RETRYABLE_MARKERS.
+_YOUTUBE_BOT_BLOCK_MARKERS = ("not a bot",)
+_YOUTUBE_RETRY_PLAYER_CLIENT = "android_vr"
+_YOUTUBE_BOT_BLOCK_RETRY_DELAY_SEC = 30
+
+
+def _is_youtube_bot_block(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _YOUTUBE_BOT_BLOCK_MARKERS)
+
 
 def platform_block_hint(url: str, text: str) -> str:
     """User-facing guidance when a site blocks automated downloads.
@@ -146,6 +163,34 @@ def platform_block_hint(url: str, text: str) -> str:
 
 def _tail_text(lines: deque) -> str:
     return "\n".join(lines)[-2000:]
+
+
+def _default_warp_cli(argv: list[str]) -> bool:
+    """Run one warp-cli command best-effort; True only on a clean exit.
+
+    The Python runner runs as the unprivileged `runner` user while
+    entrypoint.sh starts warp-svc/dbus as root, so warp-cli may be denied
+    for this user (and HOME may still point at /root through the inherited
+    environment, hence the ~runner home). Any failure — missing binary,
+    timeout, non-zero exit — returns False and callers simply skip the
+    WARP reconnect; the download itself must never fail because of it.
+    """
+    try:
+        completed = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            env={
+                **os.environ,
+                "HOME": os.path.expanduser("~runner"),
+                "PYTHONWARNINGS": "ignore",
+            },
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
 
 
 def _terminate(process: subprocess.Popen) -> None:
@@ -246,9 +291,11 @@ def _binary_name(argv: list[str]) -> str:
 
 
 class Downloader:
-    def __init__(self, config: RunnerConfig, tikwm_client=None):
+    def __init__(self, config: RunnerConfig, tikwm_client=None, warp_cli_runner=None, sleep=None):
         self.config = config
         self._tikwm_client = tikwm_client
+        self._warp_cli_runner = warp_cli_runner or _default_warp_cli
+        self._sleep = sleep or time.sleep
 
     @property
     def tikwm(self) -> TikwmClient:
@@ -276,7 +323,9 @@ class Downloader:
             return self.config.warp_proxy_url, cookies_file
         return self.config.proxy_url, cookies_file
 
-    def _base_argv(self, url: str, force_proxy: str | None = None) -> list[str]:
+    def _base_argv(
+        self, url: str, force_proxy: str | None = None, player_client: str | None = None
+    ) -> list[str]:
         argv = [
             "yt-dlp",
             "--no-playlist",
@@ -287,6 +336,8 @@ class Downloader:
             "--fragment-retries",
             "3",
         ]
+        if player_client:
+            argv += ["--extractor-args", f"youtube:player_client={player_client}"]
         proxy, cookies_file = self._egress_for(url, force_proxy)
         if cookies_file and os.path.isfile(cookies_file):
             argv += ["--cookies", cookies_file]
@@ -295,8 +346,10 @@ class Downloader:
         argv.append(url)
         return argv
 
-    def probe_info(self, url: str, force_proxy: str | None = None) -> dict:
-        argv = self._base_argv(url, force_proxy)
+    def probe_info(
+        self, url: str, force_proxy: str | None = None, player_client: str | None = None
+    ) -> dict:
+        argv = self._base_argv(url, force_proxy, player_client=player_client)
         argv = argv[:-1] + ["-J", "--skip-download", url]
         try:
             completed = subprocess.run(
@@ -349,6 +402,13 @@ class Downloader:
         try:
             return self._attempt_yt_dlp(url, dest_dir, on_progress, force_proxy=None)
         except DownloadError as exc:
+            # YouTube bot walls are intermittent per WARP session: retry
+            # once in-process (fresh WARP session where WARP is the egress,
+            # plus the android_vr player client) before giving up, and if
+            # still blocked report a retryable failure so the queue tries
+            # again on a later attempt instead of dying permanently here.
+            if detect_platform(url) == "youtube" and _is_youtube_bot_block(exc.message):
+                return self._youtube_bot_block_retry(url, dest_dir, on_progress, exc)
             already_warp = self._egress_for(url)[0] == self.config.warp_proxy_url
             blocked = platform_block_hint(url, exc.message) != ""
             if self.config.warp_enabled and not already_warp and blocked:
@@ -370,6 +430,66 @@ class Downloader:
                     exc.stage, exc.message + tikwm_note, retryable=exc.retryable
                 ) from exc
             raise
+
+    def _youtube_bot_block_retry(
+        self,
+        url: str,
+        dest_dir: str,
+        on_progress: ProgressCallback | None,
+        first_error: DownloadError,
+    ) -> DownloadResult:
+        """One in-process retry after a YouTube bot-wall block.
+
+        Reconnects WARP when WARP is the current egress (best effort: the
+        unprivileged runner user may not be allowed, in which case this is
+        skipped), then retries the whole attempt with the android_vr
+        player client. Still blocked afterwards means the wall may be a
+        per-session coin flip, so pause briefly and fail retryable: the
+        job queue reclaims it on a later attempt (bounded by MAX_ATTEMPTS
+        in the Worker). Any other failure from the retry attempt (private,
+        age-restricted, network, ...) propagates with its own retryable
+        flag unchanged.
+        """
+        if self._egress_for(url)[0] == self.config.warp_proxy_url:
+            self._reconnect_warp()
+        try:
+            return self._attempt_yt_dlp(
+                url,
+                dest_dir,
+                on_progress,
+                force_proxy=None,
+                player_client=_YOUTUBE_RETRY_PLAYER_CLIENT,
+            )
+        except DownloadError as retry_error:
+            if not _is_youtube_bot_block(retry_error.message):
+                raise
+            self._sleep(_YOUTUBE_BOT_BLOCK_RETRY_DELAY_SEC)
+            raise DownloadError(
+                "download",
+                (
+                    f"{retry_error.message} Still blocked after retrying with "
+                    "a fresh WARP session and the android_vr player client; "
+                    "this job will be retried automatically."
+                ),
+                retryable=True,
+            ) from retry_error
+
+    def _reconnect_warp(self) -> bool:
+        """Disconnect/reconnect WARP so yt-dlp egresses on a fresh session.
+
+        Best effort only: warp-cli as the unprivileged runner user may be
+        denied by warp-svc/dbus, and a failed reconnect must never fail the
+        download — the android_vr retry runs regardless.
+        """
+        connected = False
+        for command in ("disconnect", "connect"):
+            try:
+                ok = bool(self._warp_cli_runner(["warp-cli", "--accept-tos", command]))
+            except Exception:
+                ok = False
+            if command == "connect":
+                connected = ok
+        return connected
 
     def _download_via_tikwm(
         self,
@@ -405,9 +525,10 @@ class Downloader:
         dest_dir: str,
         on_progress: ProgressCallback | None,
         force_proxy: str | None,
+        player_client: str | None = None,
     ) -> DownloadResult:
         config = self.config
-        info = self.probe_info(url, force_proxy=force_proxy)
+        info = self.probe_info(url, force_proxy=force_proxy, player_client=player_client)
         title = str(info.get("title") or "Untitled video")[:300]
         duration = info.get("duration")
         if info.get("is_live"):
@@ -440,6 +561,8 @@ class Downloader:
             os.path.join(dest_dir, "video.%(ext)s"),
         ]
         proxy, cookies_file = self._egress_for(url, force_proxy)
+        if player_client:
+            argv += ["--extractor-args", f"youtube:player_client={player_client}"]
         if cookies_file and os.path.isfile(cookies_file):
             argv += ["--cookies", cookies_file]
         if proxy:
