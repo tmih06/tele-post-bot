@@ -25,14 +25,30 @@ from .config import RunnerConfig
 from .tikwm import PhotoPostError, TikwmClient, TikwmError
 from .urlvalidate import validate_and_resolve
 
-# Prefer an H.264 MP4 with AAC audio so most downloads need no transcode;
-# fall back progressively to any merged best format.
-FORMAT_SELECTOR = (
-    "bv*[ext=mp4][vcodec^=h264][acodec!=none]+ba[ext=m4a]"
-    "/b[ext=mp4][vcodec^=h264]"
-    "/bv*[vcodec^=h264]+ba"
-    "/best"
-)
+# Format choice: selector takes the best video+audio pair (or the best
+# single file), and the sort prefers h264 video first, then resolution
+# closest to the cap, stereo, then AAC audio. Sorting (not filtering) by
+# codec matters: YouTube reports its h264 streams as avc1, so the old
+# selector filtering on vcodec^=h264 missed them entirely and fell through
+# to /best (format 18, 360p). Highest quality means long videos can exceed
+# MAX_FILE_BYTES, so _attempt_yt_dlp steps the resolution cap down
+# (1080 -> 720 -> 480) on a size failure instead of failing the job. The
+# same selector+sort applies to the probe, so probing prices the format
+# that would actually download.
+FORMAT_SELECTOR = "bv*+ba/b"
+_RES_CAPS = (1080, 720, 480)
+
+
+def _format_sort(res_cap: int) -> str:
+    return f"vcodec:h264,res:{res_cap},channels:2,acodec:aac"
+
+
+_SIZE_MARKERS = ("max-filesize", "file is larger than")
+
+
+def _is_size_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _SIZE_MARKERS)
 
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)% of")
 
@@ -125,21 +141,46 @@ _BOT_BLOCK_MARKERS = (
 )
 
 # YouTube's bot wall ("Sign in to confirm you're not a bot") is intermittent
-# per WARP session: a fresh WARP session and/or the android_vr player client
-# often passes right away, so that one case gets an in-process retry (see
-# Downloader._youtube_bot_block_retry) and, if still blocked, a retryable
-# failure so the queue tries again on a later attempt. Deliberately not
+# per WARP session: a fresh WARP session and/or the web_embedded/mweb player
+# clients often pass right away, so that one case gets an in-process retry
+# (see Downloader._youtube_bot_block_retry) and, if still blocked, a
+# retryable failure so the queue tries again on a later attempt. A bare
+# HTTP 403 from YouTube is treated the same way (the previous android_vr
+# client answers simulate OK but 403s the actual download, hence the
+# web_embedded/mweb pair). Deliberately NOT
 # matched: age gates ("confirm your age", age-restricted) and private or
-# loginwall videos, which no retry fixes and which must keep failing fast
-# via _NON_RETRYABLE_MARKERS.
+# loginwall videos — including when they surface as a 403 — which no retry
+# fixes and which must keep failing fast via _NON_RETRYABLE_MARKERS, hence
+# the permanent-marker exclusion in _is_youtube_bot_block.
 _YOUTUBE_BOT_BLOCK_MARKERS = ("not a bot",)
-_YOUTUBE_RETRY_PLAYER_CLIENT = "android_vr"
+_YOUTUBE_FORBIDDEN_MARKERS = ("http error 403", "403: forbidden", "error 403")
+_YOUTUBE_PERMANENT_MARKERS = (
+    "this video is private",
+    "private video",
+    "video unavailable",
+    "has been deleted",
+    "deleted video",
+    "age-restricted",
+    "confirm your age",
+    "login required",
+    "members-only",
+    "join this channel",
+    "copyright",
+    "premieres in",
+    "not available in your country",
+    "geo-restricted",
+)
+_YOUTUBE_RETRY_PLAYER_CLIENT = "web_embedded,mweb"
 _YOUTUBE_BOT_BLOCK_RETRY_DELAY_SEC = 30
 
 
 def _is_youtube_bot_block(text: str) -> bool:
     lowered = text.lower()
-    return any(marker in lowered for marker in _YOUTUBE_BOT_BLOCK_MARKERS)
+    if any(marker in lowered for marker in _YOUTUBE_BOT_BLOCK_MARKERS):
+        return True
+    if any(marker in lowered for marker in _YOUTUBE_PERMANENT_MARKERS):
+        return False
+    return any(marker in lowered for marker in _YOUTUBE_FORBIDDEN_MARKERS)
 
 
 def platform_block_hint(url: str, text: str) -> str:
@@ -324,7 +365,11 @@ class Downloader:
         return self.config.proxy_url, cookies_file
 
     def _base_argv(
-        self, url: str, force_proxy: str | None = None, player_client: str | None = None
+        self,
+        url: str,
+        force_proxy: str | None = None,
+        player_client: str | None = None,
+        res_cap: int = 1080,
     ) -> list[str]:
         argv = [
             "yt-dlp",
@@ -335,6 +380,10 @@ class Downloader:
             "3",
             "--fragment-retries",
             "3",
+            "--format",
+            FORMAT_SELECTOR,
+            "--format-sort",
+            _format_sort(res_cap),
         ]
         if player_client:
             argv += ["--extractor-args", f"youtube:player_client={player_client}"]
@@ -347,9 +396,13 @@ class Downloader:
         return argv
 
     def probe_info(
-        self, url: str, force_proxy: str | None = None, player_client: str | None = None
+        self,
+        url: str,
+        force_proxy: str | None = None,
+        player_client: str | None = None,
+        res_cap: int = 1080,
     ) -> dict:
-        argv = self._base_argv(url, force_proxy, player_client=player_client)
+        argv = self._base_argv(url, force_proxy, player_client=player_client, res_cap=res_cap)
         argv = argv[:-1] + ["-J", "--skip-download", url]
         try:
             completed = subprocess.run(
@@ -404,7 +457,7 @@ class Downloader:
         except DownloadError as exc:
             # YouTube bot walls are intermittent per WARP session: retry
             # once in-process (fresh WARP session where WARP is the egress,
-            # plus the android_vr player client) before giving up, and if
+            # plus the web_embedded,mweb player client) before giving up, and if
             # still blocked report a retryable failure so the queue tries
             # again on a later attempt instead of dying permanently here.
             if detect_platform(url) == "youtube" and _is_youtube_bot_block(exc.message):
@@ -442,7 +495,7 @@ class Downloader:
 
         Reconnects WARP when WARP is the current egress (best effort: the
         unprivileged runner user may not be allowed, in which case this is
-        skipped), then retries the whole attempt with the android_vr
+        skipped), then retries the whole attempt with the web_embedded,mweb
         player client. Still blocked afterwards means the wall may be a
         per-session coin flip, so pause briefly and fail retryable: the
         job queue reclaims it on a later attempt (bounded by MAX_ATTEMPTS
@@ -468,7 +521,7 @@ class Downloader:
                 "download",
                 (
                     f"{retry_error.message} Still blocked after retrying with "
-                    "a fresh WARP session and the android_vr player client; "
+                    "a fresh WARP session and the web_embedded,mweb player client; "
                     "this job will be retried automatically."
                 ),
                 retryable=True,
@@ -479,7 +532,7 @@ class Downloader:
 
         Best effort only: warp-cli as the unprivileged runner user may be
         denied by warp-svc/dbus, and a failed reconnect must never fail the
-        download — the android_vr retry runs regardless.
+        download — the web_embedded,mweb retry runs regardless.
         """
         connected = False
         for command in ("disconnect", "connect"):
@@ -528,7 +581,41 @@ class Downloader:
         player_client: str | None = None,
     ) -> DownloadResult:
         config = self.config
-        info = self.probe_info(url, force_proxy=force_proxy, player_client=player_client)
+        # Highest quality first; a size failure (yt-dlp --max-filesize or
+        # the post-download check in _finalize) steps the resolution cap
+        # down instead of failing the job. Every other error propagates
+        # immediately with its own retryable flag.
+        for res_cap in _RES_CAPS:
+            try:
+                return self._attempt_yt_dlp_at_cap(
+                    url, dest_dir, on_progress, force_proxy, player_client, res_cap
+                )
+            except DownloadError as exc:
+                if not _is_size_error(exc.message):
+                    raise
+                if res_cap == _RES_CAPS[-1]:
+                    raise DownloadError(
+                        "download",
+                        f"Video is larger than the maximum allowed size "
+                        f"({config.max_file_bytes // (1024 * 1024)} MiB) even at "
+                        "480p; try a shorter clip.",
+                        retryable=False,
+                    ) from exc
+                _clear_partial_downloads(dest_dir)
+
+    def _attempt_yt_dlp_at_cap(
+        self,
+        url: str,
+        dest_dir: str,
+        on_progress: ProgressCallback | None,
+        force_proxy: str | None,
+        player_client: str | None,
+        res_cap: int,
+    ) -> DownloadResult:
+        config = self.config
+        info = self.probe_info(
+            url, force_proxy=force_proxy, player_client=player_client, res_cap=res_cap
+        )
         title = str(info.get("title") or "Untitled video")[:300]
         duration = info.get("duration")
         if info.get("is_live"):
@@ -553,6 +640,8 @@ class Downloader:
             "--no-mtime",
             "--format",
             FORMAT_SELECTOR,
+            "--format-sort",
+            _format_sort(res_cap),
             "--merge-output-format",
             "mp4",
             "--max-filesize",
@@ -772,6 +861,22 @@ class Downloader:
             )
         os.replace(tmp_path, file_path)
         return file_path
+
+
+def _clear_partial_downloads(dest_dir: str) -> None:
+    """Remove a failed attempt's video.* artifacts before a quality step-down.
+
+    yt-dlp resumes fragments from .part/.ytdl state keyed by the output
+    name, so leftovers from the too-large attempt must not leak into the
+    next (lower-resolution) attempt writing the same output template.
+    """
+    try:
+        names = os.listdir(dest_dir)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith("video."):
+            _safe_remove(os.path.join(dest_dir, name))
 
 
 def _safe_remove(path: str) -> None:

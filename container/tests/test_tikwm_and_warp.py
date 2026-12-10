@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+from collections import deque
+from unittest.mock import patch
 
 from runner.config import RunnerConfig
 from runner.downloader import DownloadError, DownloadResult, Downloader
@@ -253,7 +255,7 @@ class YouTubeBotBlockRetryTests(unittest.TestCase):
 
         downloader._attempt_yt_dlp = fake_attempt
 
-    def test_bot_block_reconnects_warp_and_retries_with_android_vr(self):
+    def test_bot_block_reconnects_warp_and_retries_with_embedded_players(self):
         downloader = self.make_downloader()
         self.fake_attempts(
             downloader,
@@ -269,7 +271,7 @@ class YouTubeBotBlockRetryTests(unittest.TestCase):
                 ["warp-cli", "--accept-tos", "connect"],
             ],
         )
-        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
         self.assertEqual(self.sleeps, [])
 
     def test_still_blocked_after_retry_is_retryable_with_delay(self):
@@ -286,15 +288,49 @@ class YouTubeBotBlockRetryTests(unittest.TestCase):
                 downloader.download("https://www.youtube.com/watch?v=abc", tmp)
         self.assertTrue(caught.exception.retryable)
         self.assertIn("retried automatically", caught.exception.message)
-        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
         self.assertEqual(len(self.sleeps), 1)
         self.assertGreaterEqual(self.sleeps[0], 10)
+
+    def test_403_on_first_attempt_retries_with_embedded_players(self):
+        downloader = self.make_downloader()
+        forbidden = DownloadError(
+            "download",
+            "yt-dlp failed: ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            retryable=True,
+        )
+        self.fake_attempts(downloader, [forbidden, None])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Recovered")
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
+        self.assertEqual(len(self.warp_calls), 2)
+        self.assertEqual(self.sleeps, [])
+
+    def test_403_after_retry_is_retryable_with_delay(self):
+        downloader = self.make_downloader()
+        forbidden = DownloadError(
+            "download",
+            "yt-dlp could not read that link: HTTP Error 403: Forbidden",
+            retryable=True,
+        )
+        self.fake_attempts(downloader, [forbidden, forbidden])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DownloadError) as caught:
+                downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertTrue(caught.exception.retryable)
+        self.assertIn("retried automatically", caught.exception.message)
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
+        self.assertEqual(len(self.sleeps), 1)
 
     def test_private_and_age_restricted_still_fail_fast_without_retry(self):
         for message in (
             "yt-dlp failed: Video unavailable. This video is private.",
             "Sign in to confirm your age. This video is age-restricted.",
             "ERROR: Private video. Sign in if you've been granted access",
+            "yt-dlp failed: HTTP Error 403: Forbidden. This video is private.",
+            "HTTP Error 403: Forbidden. Sign in to confirm your age; "
+            "this video is age-restricted.",
         ):
             downloader = self.make_downloader()
             self.fake_attempts(
@@ -321,7 +357,7 @@ class YouTubeBotBlockRetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
         self.assertEqual(result.title, "Recovered")
-        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
 
     def test_no_warp_reconnect_when_warp_is_not_the_egress(self):
         downloader = self.make_downloader(warp_enabled=False)
@@ -333,17 +369,126 @@ class YouTubeBotBlockRetryTests(unittest.TestCase):
             result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
         self.assertEqual(result.title, "Recovered")
         self.assertEqual(self.warp_calls, [])
-        self.assertEqual(self.attempt_calls, [None, "android_vr"])
+        self.assertEqual(self.attempt_calls, [None, "web_embedded,mweb"])
 
     def test_player_client_reaches_yt_dlp_argv(self):
         downloader = self.make_downloader()
         argv = downloader._base_argv(
-            "https://www.youtube.com/watch?v=abc", player_client="android_vr"
+            "https://www.youtube.com/watch?v=abc", player_client="web_embedded,mweb"
         )
         self.assertIn("--extractor-args", argv)
-        self.assertIn("youtube:player_client=android_vr", argv)
+        self.assertIn("youtube:player_client=web_embedded,mweb", argv)
         plain = downloader._base_argv("https://www.youtube.com/watch?v=abc")
         self.assertNotIn("--extractor-args", plain)
+
+
+class FormatSelectionTests(unittest.TestCase):
+    def test_probe_argv_uses_codec_first_sort_capped_at_1080(self):
+        downloader = Downloader(make_config())
+        argv = downloader._base_argv("https://www.youtube.com/watch?v=abc")
+        self.assertEqual(argv[argv.index("--format") + 1], "bv*+ba/b")
+        self.assertEqual(
+            argv[argv.index("--format-sort") + 1],
+            "vcodec:h264,res:1080,channels:2,acodec:aac",
+        )
+
+    def test_probe_argv_res_cap_steps_down(self):
+        downloader = Downloader(make_config())
+        argv = downloader._base_argv("https://www.youtube.com/watch?v=abc", res_cap=720)
+        self.assertEqual(
+            argv[argv.index("--format-sort") + 1],
+            "vcodec:h264,res:720,channels:2,acodec:aac",
+        )
+
+
+class SizeStepDownTests(unittest.TestCase):
+    """_attempt_yt_dlp with probe/_run_capture/_finalize faked per res cap."""
+
+    def make_downloader(self, run_outcomes, finalize_outcomes=()):
+        downloader = Downloader(make_config())
+        self.probed_caps = []
+        self.run_argvs = []
+        self.finalize_calls = 0
+
+        def fake_probe(url, force_proxy=None, player_client=None, res_cap=1080):
+            self.probed_caps.append(res_cap)
+            return {"title": "Big Video", "duration": 100}
+
+        downloader.probe_info = fake_probe
+
+        def fake_run(argv, config, timeout_sec, on_output=None):
+            self.run_argvs.append(list(argv))
+            sort_arg = argv[argv.index("--format-sort") + 1]
+            cap = int(sort_arg.split("res:")[1].split(",")[0])
+            if run_outcomes[cap] == "ok":
+                dest_dir = os.path.dirname(argv[argv.index("-o") + 1])
+                with open(os.path.join(dest_dir, "video.mp4"), "wb") as handle:
+                    handle.write(b"x" * 10)
+                return 0, deque()
+            return 1, deque(["ERROR: File is larger than max-filesize (950 MiB)"])
+
+        patcher = patch("runner.downloader._run_capture", fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def fake_finalize(path, title, duration_hint):
+            self.finalize_calls += 1
+            if (
+                self.finalize_calls <= len(finalize_outcomes)
+                and finalize_outcomes[self.finalize_calls - 1] == "size"
+            ):
+                raise DownloadError(
+                    "download",
+                    "File is larger than the maximum allowed size.",
+                    retryable=False,
+                )
+            return DownloadResult(
+                file_path=path,
+                title=title,
+                duration_sec=100.0,
+                width=1280,
+                height=720,
+                size_bytes=10,
+                sha256="x",
+            )
+
+        downloader._finalize = fake_finalize
+        return downloader
+
+    def test_max_filesize_steps_down_1080_to_720(self):
+        downloader = self.make_downloader({1080: "size", 720: "ok", 480: "ok"})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Big Video")
+        self.assertEqual(self.probed_caps, [1080, 720])
+        sorts = [a[a.index("--format-sort") + 1] for a in self.run_argvs]
+        self.assertEqual(
+            sorts,
+            [
+                "vcodec:h264,res:1080,channels:2,acodec:aac",
+                "vcodec:h264,res:720,channels:2,acodec:aac",
+            ],
+        )
+        for argv in self.run_argvs:
+            self.assertEqual(argv[argv.index("--format") + 1], "bv*+ba/b")
+
+    def test_oversized_finalize_also_steps_down(self):
+        downloader = self.make_downloader(
+            {1080: "ok", 720: "ok", 480: "ok"}, finalize_outcomes=["size"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertEqual(result.title, "Big Video")
+        self.assertEqual(self.probed_caps, [1080, 720])
+
+    def test_still_too_big_at_480_fails_with_clear_message(self):
+        downloader = self.make_downloader({1080: "size", 720: "size", 480: "size"})
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(DownloadError) as caught:
+                downloader.download("https://www.youtube.com/watch?v=abc", tmp)
+        self.assertFalse(caught.exception.retryable)
+        self.assertIn("480p", caught.exception.message)
+        self.assertEqual(self.probed_caps, [1080, 720, 480])
 
 
 class FinalizeVerificationTests(unittest.TestCase):

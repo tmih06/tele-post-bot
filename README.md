@@ -209,7 +209,8 @@ NET_ADMIN needed), TikTok goes through the TikWM API, and other sites
 retry once through WARP after a block error. YouTube bot blocks are
 intermittent per WARP session, so the runner also retries those once
 in-process (fresh WARP session where WARP is the egress, plus YouTube's
-`android_vr` player client); if still blocked, the job is reported
+`web_embedded`/`mweb` player clients; a bare HTTP 403 gets the same retry);
+if still blocked, the job is reported
 retryable and the queue tries again on a later attempt. Private,
 age-restricted, and login-gated videos still fail immediately.
 
